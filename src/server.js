@@ -1,0 +1,650 @@
+// Pilot demo app: "3D Viewer (demo)". A partner's server as Pilot sees it:
+//   /pilot/webhook  install notices and the lab's events (signed)
+//   /pilot/card     data for the card on the case page (card.load, signed)
+//   /pilot/action   the card's buttons (card.action, signed)
+//   /viewer         the page embedded in the card (opened with pilot_token), which opens the case's scans in 3D and
+//                   saves a reviewed copy back to the case
+//   /setup          the setup page shown on the installed app's page in Pilot
+//   /oauth/*        a tiny "Demo Viewer account" sign-in, so Pilot's Connect your account can be shown too
+// Everything Pilot-facing is in pilot.js; how to set it up is in README.md.
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
+import https from 'node:https'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { api, config, forgetToken, PilotError, putBytes, verifyPageToken, verifySignature } from './pilot.js'
+import { recordEvent, store } from './store.js'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const PORT = Number(process.env.PORT ?? 8080)
+const PUBLIC_URL = (process.env.PUBLIC_URL ?? `http://localhost:${PORT}`).replace(/\/$/, '')
+const ADMIN_KEY = process.env.ADMIN_KEY ?? ''
+const OAUTH = {
+    clientId: process.env.OAUTH_CLIENT_ID ?? '',
+    clientSecret: process.env.OAUTH_CLIENT_SECRET ?? '',
+    // Only these may get a code: Pilot's callback address, shown on the app's Installation tab in Pilot.
+    redirectUris: (process.env.OAUTH_REDIRECT_URIS ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+}
+const MODEL_EXTENSIONS = ['stl', 'ply', 'obj']
+const SESSION_LIFE_MS = 30 * 60_000
+const MAX_MODEL_BYTES = 150 * 1024 * 1024
+const MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Helpers
+
+const escapeHtml = (value) =>
+    String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+
+const BASE_HEADERS = {
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'strict-transport-security': 'max-age=31536000',
+}
+
+function send(res, status, body, headers = {}) {
+    if (res.headersSent) return
+    res.writeHead(status, { ...BASE_HEADERS, 'cache-control': 'no-store', ...headers })
+    res.end(body)
+}
+
+const json = (res, status, value, headers) => send(res, status, JSON.stringify(value), { 'content-type': 'application/json', ...headers })
+
+function page(res, status, title, body, { frameAncestors = "'none'", nonce } = {}) {
+    const csp = [
+        "default-src 'none'",
+        `style-src 'self'`,
+        `script-src 'self'${nonce ? ` 'nonce-${nonce}'` : ''}`,
+        "img-src 'self' data:",
+        "form-action 'self'",
+        "base-uri 'none'",
+        `frame-ancestors ${frameAncestors}`,
+    ].join('; ')
+    send(
+        res,
+        status,
+        `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><link rel="stylesheet" href="/static/app.css"></head><body>${body}</body></html>`,
+        { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp },
+    )
+}
+
+async function readBody(req, limit) {
+    const chunks = []
+    let size = 0
+    for await (const chunk of req) {
+        size += chunk.length
+        if (size > limit) throw new PilotError(413, 'Too large.')
+        chunks.push(chunk)
+    }
+    return Buffer.concat(chunks)
+}
+
+/** The origin of an address, or null: keeps anything odd out of a CSP header. */
+function originOf(value) {
+    try {
+        const url = new URL(value)
+        if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) return null
+        return url.origin
+    } catch {
+        return null
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Viewer sessions: a page token is good for 5 minutes, so the viewer swaps it for a session that the page's own calls use.
+// The app's Pilot token never reaches the browser.
+
+const sessions = new Map()
+
+function newSession(claims) {
+    const id = crypto.randomBytes(24).toString('base64url')
+    sessions.set(id, {
+        installationId: claims.installation_id,
+        organizationId: claims.organization_id,
+        caseId: claims.record?.id ?? null,
+        portal: originOf(claims.portal),
+        viewer: claims.viewer,
+        userId: claims.sub ?? null,
+        context: claims.context ?? 'card',
+        expiresAt: Date.now() + SESSION_LIFE_MS,
+    })
+    return id
+}
+
+function sessionOf(req) {
+    const id = req.headers['x-viewer-session']
+    const session = typeof id === 'string' ? sessions.get(id) : undefined
+    if (!session || session.expiresAt < Date.now()) return null
+    if (!store.get().installations[session.installationId]?.active) return null // uninstalled since
+    return session
+}
+
+setInterval(() => {
+    const now = Date.now()
+    for (const [id, s] of sessions) if (s.expiresAt < now) sessions.delete(id)
+    store.change((s) => {
+        for (const [code, c] of Object.entries(s.codes)) if (c.expiresAt < now) delete s.codes[code]
+    })
+}, 60_000).unref()
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Pilot's signed requests
+
+async function signedJson(req, res, limit = 1024 * 1024) {
+    const raw = (await readBody(req, limit)).toString('utf8')
+    if (!verifySignature(req.headers['x-pilot-signature'], raw)) {
+        json(res, 401, { error: 'bad signature' })
+        return null
+    }
+    try {
+        return JSON.parse(raw)
+    } catch {
+        json(res, 400, { error: 'not JSON' })
+        return null
+    }
+}
+
+async function onWebhook(req, res) {
+    const event = await signedJson(req, res)
+    if (!event) return
+    const installationId = event.installationId ?? req.headers['x-pilot-installation'] ?? null
+    const fresh = recordEvent(req.headers['x-pilot-delivery'] ?? event.id, { ...event, installationId })
+    if (!fresh) return json(res, 200, { ok: true, duplicate: true })
+
+    switch (event.type) {
+        case 'app.installed':
+        case 'app.scopes_updated':
+        case 'app.settings_updated':
+        case 'app.connected':
+            store.change((s) => {
+                s.installations[installationId] = {
+                    ...s.installations[installationId],
+                    active: true,
+                    organizationId: event.organizationId,
+                    organizationName: event.organizationName,
+                    scopes: event.scopes ?? [],
+                    setupCompleted: !!event.setupCompleted,
+                    updatedAt: new Date().toISOString(),
+                }
+            })
+            forgetToken(installationId) // its scopes may have changed
+            break
+        case 'app.uninstalled':
+            store.change((s) => {
+                if (s.installations[installationId]) s.installations[installationId].active = false
+            })
+            forgetToken(installationId)
+            break
+    }
+    json(res, 200, { ok: true })
+}
+
+/** The case's 3D files, through the app's token: what the viewer may open. */
+async function modelFiles(installationId, caseId) {
+    const list = await api(installationId, 'GET', `/cases/${encodeURIComponent(caseId)}/files`)
+    const files = (list?.files ?? []).filter((f) => MODEL_EXTENSIONS.includes(String(f.name).split('.').pop()?.toLowerCase()))
+    return { files, folders: list?.folders ?? [], fileManagement: !!list?.fileManagement }
+}
+
+const cardCache = new Map()
+
+async function onCardLoad(req, res) {
+    const body = await signedJson(req, res)
+    if (!body) return
+    if (body.type !== 'card.load' || body.record?.type !== 'case') return json(res, 400, { error: 'not a card load' })
+    const { installationId, record } = body
+    const state = store.get()
+    const key = `${installationId}:${record.id}`
+    try {
+        let count = cardCache.get(key)
+        if (!count || count.at < Date.now() - 30_000) {
+            const { files } = await modelFiles(installationId, record.id)
+            count = { at: Date.now(), value: files.length }
+            cardCache.set(key, count)
+        }
+        const viewed = state.viewed[key]
+        json(res, 200, {
+            data: {
+                status: count.value === 0 ? 'No 3D files yet' : `${count.value} 3D file${count.value === 1 ? '' : 's'} to view`,
+                models: count.value,
+                lastOpened: viewed?.openedAt ?? null,
+                lastSaved: viewed?.savedAt ?? null,
+                queued: (state.queued[key] ?? []).length,
+                account: state.accounts[installationId]?.name ?? null,
+            },
+        })
+    } catch (error) {
+        console.error('card.load', error.message)
+        json(res, 502, { error: 'Pilot did not answer.' })
+    }
+}
+
+async function onCardAction(req, res) {
+    const body = await signedJson(req, res)
+    if (!body) return
+    if (body.type !== 'card.action' || body.record?.type !== 'case') return json(res, 400, { error: 'not a card action' })
+    const key = `${body.installationId}:${body.record.id}`
+    switch (body.action) {
+        case 'open_in_viewer': {
+            // Don't trust the links in the request: keep the ids, and look the files up again when the viewer opens.
+            const ids = (Array.isArray(body.files) ? body.files : []).map((f) => String(f.id)).slice(0, 50)
+            store.change((s) => {
+                s.queued[key] = ids
+            })
+            return json(res, 200, { message: ids.length ? `${ids.length} file${ids.length === 1 ? '' : 's'} ready in the viewer.` : 'Nothing chosen.' })
+        }
+        case 'clear_viewer':
+            store.change((s) => {
+                delete s.queued[key]
+            })
+            return json(res, 200, { message: 'The viewer shows every 3D file again.' })
+        default:
+            return json(res, 400, { message: 'This button does nothing in this version of the app.' })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The viewer page and its calls
+
+function onViewer(req, res, url) {
+    const claims = verifyPageToken(url.searchParams.get('pilot_token'))
+    if (!claims || claims.context === 'setup' || claims.record?.type !== 'case' || !claims.portal) {
+        return page(res, 401, 'Open it from Pilot', `<main class="note"><h1>Open this from a case in Pilot</h1><p>This page only works inside Pilot's case page.</p></main>`)
+    }
+    const portal = originOf(claims.portal)
+    if (!portal) return page(res, 400, 'Not available', `<main class="note"><p>This Pilot address can't show the viewer.</p></main>`)
+    if (!store.get().installations[claims.installation_id]?.active) {
+        // We missed app.installed (the server was down): Pilot's signed token is proof enough, so learn the install now.
+        store.change((s) => {
+            s.installations[claims.installation_id] = { ...s.installations[claims.installation_id], active: true, organizationId: claims.organization_id, updatedAt: new Date().toISOString() }
+        })
+    }
+    const session = newSession(claims)
+    const nonce = crypto.randomBytes(16).toString('base64')
+    const fileOrigins = [originOf(config.api), 'https://storage.googleapis.com', ...(process.env.FILE_ORIGINS ?? '').split(',').map(originOf)].filter(Boolean)
+    const csp = [
+        "default-src 'none'",
+        `script-src 'self' 'nonce-${nonce}'`,
+        "style-src 'self'",
+        "img-src 'self' data: blob:",
+        `connect-src 'self' ${[...new Set(fileOrigins)].join(' ')}`,
+        "base-uri 'none'",
+        "form-action 'none'",
+        `frame-ancestors ${portal}`,
+    ].join('; ')
+    const html = fs
+        .readFileSync(path.join(root, 'public/viewer.html'), 'utf8')
+        .replaceAll('{{nonce}}', nonce)
+        .replace('{{session}}', escapeHtml(session))
+        .replace('{{portal}}', escapeHtml(portal))
+    send(res, 200, html, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp })
+}
+
+async function onFiles(req, res) {
+    const session = sessionOf(req)
+    if (!session?.caseId) return json(res, 401, { message: 'Open the viewer again from the case.' })
+    const key = `${session.installationId}:${session.caseId}`
+    const { files } = await modelFiles(session.installationId, session.caseId)
+    const queued = new Set(store.get().queued[key] ?? [])
+    store.change((s) => {
+        s.viewed[key] = { ...s.viewed[key], openedAt: new Date().toISOString() }
+    })
+    json(res, 200, {
+        files: files.map((f) => ({
+            id: f.id,
+            name: f.name,
+            source: f.source,
+            version: f.version ?? null,
+            scanType: f.scanType ?? null,
+            size: f.size ?? null,
+            createdAt: f.createdAt ?? null,
+            url: f.url,
+            chosen: queued.has(String(f.id)),
+        })),
+    })
+}
+
+function cleanName(value, fallback) {
+    const name = String(value ?? '')
+        .replace(/[^\w.\- ()]+/g, '_')
+        .trim()
+        .slice(0, 120)
+    return name || fallback
+}
+
+/** Where the lab wants our files ("Where files go" field, key save_to): a design version unless it chose otherwise. */
+async function saveTarget(installationId) {
+    const installation = await api(installationId, 'GET', '/apps/installation')
+    return { target: installation?.settings?.save_to || 'design', scopes: installation?.scopes ?? installation?.grantedScopes ?? [] }
+}
+
+async function onSave(req, res, url) {
+    const session = sessionOf(req)
+    if (!session?.caseId || session.viewer !== 'lab') return json(res, 401, { message: 'Open the viewer again from the case.' })
+    const bytes = await readBody(req, MAX_MODEL_BYTES)
+    if (bytes.length < 84) return json(res, 400, { message: 'Nothing to save.' })
+    const fileName = cleanName(url.searchParams.get('name'), 'reviewed.stl').replace(/(\.stl)?$/i, '.stl')
+    const { caseId, installationId } = session
+    const { target } = await saveTarget(installationId)
+    let saved
+    if (target === 'attachment') {
+        saved = await saveAttachment(installationId, caseId, fileName, 'model/stl', bytes)
+    } else if (target !== 'design' && target !== 'scan') {
+        const start = await api(installationId, 'POST', `/cases/${caseId}/files/upload`, { folderId: target, subPath: 'Demo viewer', fileName, contentType: 'model/stl' })
+        await putBytes(start.uploadUrl, bytes, 'model/stl')
+        await api(installationId, 'POST', `/cases/${caseId}/files/upload/complete`, {
+            folderId: target,
+            subPath: 'Demo viewer',
+            cloudPath: start.cloudPath,
+            fileName: start.fileName,
+            size: bytes.length,
+            contentType: 'model/stl',
+        })
+        saved = { where: 'folder', name: start.fileName }
+    } else {
+        const start = await api(installationId, 'POST', `/cases/${caseId}/design-versions/initiate-upload`, {
+            files: [{ fileName, contentType: 'model/stl', size: bytes.length }],
+        })
+        await putBytes(start.files[0].uploadUrl, bytes, 'model/stl')
+        const version = await api(installationId, 'POST', `/cases/${caseId}/design-versions/complete-upload`, {
+            folderPath: start.folderPath,
+            files: [{ fileName, cloudPath: start.files[0].cloudPath }],
+        })
+        saved = { where: 'design', version: version?.versionNumber ?? version?.version ?? null }
+    }
+    store.change((s) => {
+        const key = `${installationId}:${caseId}`
+        s.viewed[key] = { ...s.viewed[key], savedAt: new Date().toISOString() }
+    })
+    cardCache.delete(`${installationId}:${caseId}`)
+    json(res, 200, saved)
+}
+
+async function saveAttachment(installationId, caseId, fileName, contentType, bytes) {
+    const start = await api(installationId, 'POST', `/cases/${caseId}/attachments/initiate-upload`, { fileName, size: bytes.length, contentType })
+    await putBytes(start.uploadUrl, bytes, contentType)
+    await api(installationId, 'POST', `/cases/${caseId}/attachments/complete-upload`, { fileKey: start.fileKey, fileName })
+    return { where: 'attachment', name: fileName }
+}
+
+async function onSnapshot(req, res) {
+    const session = sessionOf(req)
+    if (!session?.caseId || session.viewer !== 'lab') return json(res, 401, { message: 'Open the viewer again from the case.' })
+    const bytes = await readBody(req, MAX_SNAPSHOT_BYTES)
+    // Only a real PNG goes into the lab's case.
+    if (bytes.length < 8 || !bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+        return json(res, 400, { message: 'A snapshot is a PNG picture.' })
+    }
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')
+    json(res, 200, await saveAttachment(session.installationId, session.caseId, `Viewer snapshot ${stamp}.png`, 'image/png', bytes))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Setup page: one choice (the marker color), then tells Pilot setup is done.
+
+function onSetupPage(req, res, url) {
+    const claims = verifyPageToken(url.searchParams.get('pilot_token'))
+    const portal = claims && originOf(claims.portal)
+    if (!claims || claims.context !== 'setup' || !portal) return page(res, 401, 'Open it from Pilot', `<main class="note"><p>Open this page from the installed app in Pilot.</p></main>`)
+    const session = newSession(claims)
+    const nonce = crypto.randomBytes(16).toString('base64')
+    const color = store.get().installations[claims.installation_id]?.markerColor ?? '#e11d48'
+    page(
+        res,
+        200,
+        'Set up 3D Viewer',
+        `<main class="setup" data-session="${escapeHtml(session)}" data-portal="${escapeHtml(portal)}">
+            <h1>Set up 3D Viewer</h1>
+            <p>Pick the color of the marks your team puts on a scan.</p>
+            <label>Marker color <input type="color" id="color" value="${escapeHtml(color)}"></label>
+            <button id="done">Save and finish setup</button>
+            <p id="status" role="status"></p>
+        </main><script src="/static/setup.js" nonce="${nonce}"></script>`,
+        { frameAncestors: portal, nonce },
+    )
+}
+
+async function onSetupSave(req, res) {
+    const session = sessionOf(req)
+    if (!session || session.context !== 'setup') return json(res, 401, { message: 'Open the page again from Pilot.' })
+    const body = JSON.parse((await readBody(req, 4096)).toString('utf8') || '{}')
+    const color = /^#[0-9a-f]{6}$/i.test(body.color ?? '') ? body.color : '#e11d48'
+    store.change((s) => {
+        s.installations[session.installationId] = { ...s.installations[session.installationId], markerColor: color }
+    })
+    await api(session.installationId, 'POST', '/apps/installation/setup', { done: true })
+    json(res, 200, { ok: true })
+}
+
+function onViewerSettings(req, res) {
+    const session = sessionOf(req)
+    if (!session) return json(res, 401, { message: 'Open the viewer again from the case.' })
+    json(res, 200, { markerColor: store.get().installations[session.installationId]?.markerColor ?? '#e11d48', canSave: session.viewer === 'lab' })
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A tiny OAuth server for "Connect your Demo Viewer account" (authorization code with PKCE)
+
+const sha256url = (value) => crypto.createHash('sha256').update(value).digest('base64url')
+
+function authorizeProblem(p) {
+    if (!OAUTH.clientId) return 'Connect is not set up on this server.'
+    if (p.get('response_type') !== 'code') return 'Only response_type=code is supported.'
+    if (p.get('client_id') !== OAUTH.clientId) return 'Unknown client.'
+    if (!OAUTH.redirectUris.includes(p.get('redirect_uri') ?? '')) return 'That redirect address is not registered.'
+    if (p.get('code_challenge_method') !== 'S256' || !/^[\w-]{43,128}$/.test(p.get('code_challenge') ?? '')) return 'PKCE (S256) is required.'
+    return null
+}
+
+function onAuthorizePage(req, res, url) {
+    const p = url.searchParams
+    const problem = authorizeProblem(p)
+    if (problem) return page(res, 400, 'Sign in', `<main class="note"><h1>Can't connect</h1><p>${escapeHtml(problem)}</p></main>`)
+    const hidden = ['client_id', 'redirect_uri', 'state', 'code_challenge', 'code_challenge_method', 'scope', 'response_type']
+        .map((k) => `<input type="hidden" name="${k}" value="${escapeHtml(p.get(k) ?? '')}">`)
+        .join('')
+    page(
+        res,
+        200,
+        'Sign in to 3D Viewer',
+        `<main class="signin"><h1>Sign in to 3D Viewer</h1><p>This is a demo account: any name works.</p>
+        <form method="post" action="/oauth/authorize">${hidden}
+            <label>Your name <input name="account" required maxlength="60" autocomplete="name"></label>
+            <button name="decision" value="allow">Allow Pilot to use my account</button>
+            <button name="decision" value="deny" class="secondary">Cancel</button>
+        </form></main>`,
+    )
+}
+
+async function onAuthorizeDecision(req, res) {
+    const p = new URLSearchParams((await readBody(req, 8192)).toString('utf8'))
+    const problem = authorizeProblem(p)
+    if (problem) return page(res, 400, 'Sign in', `<main class="note"><p>${escapeHtml(problem)}</p></main>`)
+    const back = new URL(p.get('redirect_uri'))
+    if (p.get('state')) back.searchParams.set('state', p.get('state'))
+    if (p.get('decision') !== 'allow') {
+        back.searchParams.set('error', 'access_denied')
+        return send(res, 302, '', { location: back.toString() })
+    }
+    const code = crypto.randomBytes(24).toString('base64url')
+    store.change((s) => {
+        s.codes[sha256url(code)] = {
+            account: String(p.get('account') ?? '').trim().slice(0, 60) || 'Demo account',
+            redirectUri: p.get('redirect_uri'),
+            challenge: p.get('code_challenge'),
+            expiresAt: Date.now() + 5 * 60_000,
+        }
+    })
+    back.searchParams.set('code', code)
+    send(res, 302, '', { location: back.toString() })
+}
+
+function clientFrom(req, p) {
+    const basic = /^Basic (.+)$/i.exec(req.headers.authorization ?? '')
+    if (basic) {
+        const [id, secret] = Buffer.from(basic[1], 'base64').toString().split(':')
+        return { id: decodeURIComponent(id ?? ''), secret: decodeURIComponent(secret ?? '') }
+    }
+    return { id: p.get('client_id') ?? '', secret: p.get('client_secret') ?? '' }
+}
+
+function issueTokens(account) {
+    const access = crypto.randomBytes(24).toString('base64url')
+    const refresh = crypto.randomBytes(24).toString('base64url')
+    store.change((s) => {
+        s.grants[sha256url(access)] = { account, kind: 'access', expiresAt: Date.now() + 3600_000 }
+        s.grants[sha256url(refresh)] = { account, kind: 'refresh' }
+    })
+    return { access_token: access, token_type: 'Bearer', expires_in: 3600, refresh_token: refresh, scope: 'viewer' }
+}
+
+async function onToken(req, res) {
+    const raw = (await readBody(req, 8192)).toString('utf8')
+    const p = (req.headers['content-type'] ?? '').includes('json') ? new URLSearchParams(JSON.parse(raw || '{}')) : new URLSearchParams(raw)
+    const client = clientFrom(req, p)
+    const fail = (error, status = 400) => json(res, status, { error })
+    if (!OAUTH.clientId || client.id !== OAUTH.clientId || !OAUTH.clientSecret || client.secret.length !== OAUTH.clientSecret.length || !crypto.timingSafeEqual(Buffer.from(client.secret), Buffer.from(OAUTH.clientSecret))) {
+        return fail('invalid_client', 401)
+    }
+    if (p.get('grant_type') === 'authorization_code') {
+        const key = sha256url(p.get('code') ?? '')
+        const grant = store.change((s) => {
+            const g = s.codes[key]
+            delete s.codes[key] // one use only
+            return g
+        })
+        if (!grant || grant.expiresAt < Date.now()) return fail('invalid_grant')
+        if (grant.redirectUri !== p.get('redirect_uri')) return fail('invalid_grant')
+        if (sha256url(p.get('code_verifier') ?? '') !== grant.challenge) return fail('invalid_grant')
+        return json(res, 200, issueTokens(grant.account))
+    }
+    if (p.get('grant_type') === 'refresh_token') {
+        const key = sha256url(p.get('refresh_token') ?? '')
+        const grant = store.change((s) => {
+            const g = s.grants[key]
+            if (g?.kind === 'refresh') delete s.grants[key] // rotate
+            return g
+        })
+        if (grant?.kind !== 'refresh') return fail('invalid_grant')
+        return json(res, 200, issueTokens(grant.account))
+    }
+    fail('unsupported_grant_type')
+}
+
+/** Who an access token is: the app's server asks this when Pilot says the lab connected (app.connected). */
+function accountFor(accessToken) {
+    const grant = store.get().grants[sha256url(accessToken ?? '')]
+    return grant?.kind === 'access' && grant.expiresAt > Date.now() ? grant.account : null
+}
+
+async function learnAccount(installationId) {
+    const installation = await api(installationId, 'GET', '/apps/installation')
+    const token = installation?.connection?.accessToken ?? installation?.connection?.access_token
+    const name = accountFor(token)
+    store.change((s) => {
+        if (name) s.accounts[installationId] = { name, at: new Date().toISOString() }
+        else delete s.accounts[installationId]
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Pages for people
+
+function onHome(res) {
+    page(
+        res,
+        200,
+        '3D Viewer for Pilot',
+        `<main class="note"><h1>3D Viewer for Pilot (demo)</h1>
+        <p>A demo of a Pilot app. It opens a case's scans in 3D on the case page, lets your team mark them up, and saves a reviewed copy back to the case as a design version.</p>
+        <p>Install it in Pilot: <strong>Settings</strong> &gt; <strong>Apps</strong>, and search for 3D Viewer.</p></main>`,
+    )
+}
+
+function onAdmin(res, url) {
+    const key = url.searchParams.get('key') ?? ''
+    if (!ADMIN_KEY || key.length !== ADMIN_KEY.length || !crypto.timingSafeEqual(Buffer.from(key), Buffer.from(ADMIN_KEY))) {
+        return send(res, 404, 'Not found', { 'content-type': 'text/plain' })
+    }
+    const s = store.get()
+    const rows = (list) => list.join('') || '<tr><td colspan="9">None yet</td></tr>'
+    page(
+        res,
+        200,
+        'Demo viewer admin',
+        `<main class="admin"><h1>Installations</h1><table><tr><th>Installation</th><th>Lab</th><th>Active</th><th>Scopes</th><th>Account</th><th>Updated</th></tr>${rows(
+            Object.entries(s.installations).map(
+                ([id, i]) =>
+                    `<tr><td>${escapeHtml(id)}</td><td>${escapeHtml(i.organizationName ?? i.organizationId)}</td><td>${i.active ? 'yes' : 'no'}</td><td>${escapeHtml((i.scopes ?? []).join(' '))}</td><td>${escapeHtml(s.accounts[id]?.name)}</td><td>${escapeHtml(i.updatedAt)}</td></tr>`,
+            ),
+        )}</table>
+        <h1>Last events</h1><table><tr><th>At</th><th>Type</th><th>Installation</th><th>Subject</th></tr>${rows(
+            s.events.slice(0, 100).map((e) => `<tr><td>${escapeHtml(e.at)}</td><td>${escapeHtml(e.type)}</td><td>${escapeHtml(e.installationId)}</td><td>${escapeHtml(e.subject)}</td></tr>`),
+        )}</table></main>`,
+    )
+}
+
+const STATIC_TYPES = { '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' }
+
+function serveFile(res, base, relative) {
+    const file = path.resolve(base, relative)
+    if (!file.startsWith(base + path.sep) || !STATIC_TYPES[path.extname(file)] || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+        return send(res, 404, 'Not found', { 'content-type': 'text/plain' })
+    }
+    send(res, 200, fs.readFileSync(file), { 'content-type': STATIC_TYPES[path.extname(file)], 'cache-control': 'public, max-age=3600' })
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+async function route(req, res) {
+    const url = new URL(req.url, PUBLIC_URL)
+    const p = url.pathname
+    const m = req.method
+    if (m === 'GET' && p === '/') return onHome(res)
+    if (m === 'GET' && p === '/health') return json(res, 200, { ok: true })
+    if (m === 'GET' && p === '/admin') return onAdmin(res, url)
+    if (m === 'POST' && p === '/pilot/webhook') {
+        await onWebhook(req, res)
+        // Who the lab connected as, once Pilot says so (after answering Pilot, which waits on us).
+        const last = store.get().events[0]
+        if (last?.type === 'app.connected' && last.installationId) learnAccount(last.installationId).catch((e) => console.error('connected', e.message))
+        return
+    }
+    if (m === 'POST' && p === '/pilot/card') return onCardLoad(req, res)
+    if (m === 'POST' && p === '/pilot/action') return onCardAction(req, res)
+    if (m === 'GET' && p === '/viewer') return onViewer(req, res, url)
+    if (m === 'GET' && p === '/setup') return onSetupPage(req, res, url)
+    if (m === 'GET' && p === '/api/files') return onFiles(req, res)
+    if (m === 'GET' && p === '/api/settings') return onViewerSettings(req, res)
+    if (m === 'POST' && p === '/api/save') return onSave(req, res, url)
+    if (m === 'POST' && p === '/api/snapshot') return onSnapshot(req, res)
+    if (m === 'POST' && p === '/api/setup') return onSetupSave(req, res)
+    if (m === 'GET' && p === '/oauth/authorize') return onAuthorizePage(req, res, url)
+    if (m === 'POST' && p === '/oauth/authorize') return onAuthorizeDecision(req, res)
+    if (m === 'POST' && p === '/oauth/token') return onToken(req, res)
+    if (m === 'GET' && p.startsWith('/static/')) return serveFile(res, path.join(root, 'public'), p.slice('/static/'.length))
+    if (m === 'GET' && p.startsWith('/vendor/three/')) return serveFile(res, path.join(root, 'node_modules/three'), p.slice('/vendor/three/'.length))
+    send(res, 404, 'Not found', { 'content-type': 'text/plain' })
+}
+
+async function handler(req, res) {
+    try {
+        await route(req, res)
+    } catch (error) {
+        const status = error instanceof PilotError ? (error.status === 413 ? 413 : 502) : 500
+        console.error(req.method, req.url?.split('?')[0], error.message)
+        json(res, status, { message: status === 413 ? 'That file is too large.' : status === 502 ? `Pilot said: ${error.message}` : 'Something went wrong.' })
+    }
+}
+
+for (const [name, value] of Object.entries({ PILOT_CLIENT_ID: config.clientId, PILOT_CLIENT_SECRET: config.clientSecret, PILOT_SIGNING_SECRET: config.signingSecret })) {
+    if (!value) console.warn(`${name} is not set: Pilot's requests and pages will be refused.`)
+}
+
+const server =
+    process.env.TLS_CERT && process.env.TLS_KEY
+        ? https.createServer({ cert: fs.readFileSync(process.env.TLS_CERT), key: fs.readFileSync(process.env.TLS_KEY) }, handler)
+        : http.createServer(handler)
+server.requestTimeout = 120_000
+server.listen(PORT, () => console.log(`3D Viewer demo on ${PUBLIC_URL} (port ${PORT}), Pilot API ${config.api}`))

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewer-session" content="{{session}}">
+<meta name="pilot-portal" content="{{portal}}">
+<title>3D Viewer</title>
+<link rel="stylesheet" href="/static/app.css">
+<script type="importmap" nonce="{{nonce}}">
+{ "imports": { "three": "/vendor/three/build/three.module.js", "three/addons/": "/vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body class="viewer">
+<header class="bar">
+  <select id="file" aria-label="File to show"></select>
+  <button id="mark" aria-pressed="false" title="Click the model to put a mark on it">Mark</button>
+  <button id="undo" disabled>Undo mark</button>
+  <span class="grow"></span>
+  <button id="snapshot" disabled>Save picture</button>
+  <button id="save" class="primary" disabled>Save to case</button>
+</header>
+<div id="stage" role="img" aria-label="3D view of the case's scan"></div>
+<p id="status" role="status">Loading the case's files…</p>
+<script type="module" src="/static/viewer.js"></script>
+</body>
+</html>

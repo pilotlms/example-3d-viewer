@@ -1,0 +1,17 @@
+{
+  "name": "pilot-demo-viewer",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "An example Pilot app: a 3D viewer on the case page that opens the case's scans and saves a reviewed copy back to the case.",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch --env-file=.env src/server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "three": "^0.171.0"
+  }
+}

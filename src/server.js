@@ -57,6 +57,8 @@ function page(res, status, title, body, { frameAncestors = "'none'", nonce } = {
         `style-src 'self'`,
         `script-src 'self'${nonce ? ` 'nonce-${nonce}'` : ''}`,
         "img-src 'self' data:",
+        // The setup page saves with fetch('/api/setup'); without this, default-src 'none' blocks it.
+        "connect-src 'self'",
         "form-action 'self'",
         "base-uri 'none'",
         `frame-ancestors ${frameAncestors}`,
@@ -305,6 +307,14 @@ async function onFiles(req, res) {
     })
 }
 
+/** Which files the card's "Choose files to open" button picked, so an open viewer can switch to them. Read from our own
+ * store only: asking it every few seconds costs Pilot nothing. */
+function onChoice(req, res) {
+    const session = sessionOf(req)
+    if (!session?.caseId) return json(res, 401, { message: 'Open the viewer again from the case.' })
+    json(res, 200, { chosen: store.get().queued[`${session.installationId}:${session.caseId}`] ?? [] })
+}
+
 function cleanName(value, fallback) {
     const name = String(value ?? '')
         .replace(/[^\w.\- ()]+/g, '_')
@@ -376,7 +386,9 @@ async function onSnapshot(req, res) {
     if (bytes.length < 8 || !bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
         return json(res, 400, { message: 'A snapshot is a PNG picture.' })
     }
-    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')
+    // The viewer sends the time where the person is (a lab's day isn't UTC's); anything else falls back to UTC.
+    const at = new URL(req.url, 'https://viewer').searchParams.get('at') ?? ''
+    const stamp = /^\d{4}-\d{2}-\d{2} \d{2}\.\d{2}$/.test(at) ? at : new Date().toISOString().slice(0, 16).replace('T', ' ').replace(':', '.')
     json(res, 200, await saveAttachment(session.installationId, session.caseId, `Viewer snapshot ${stamp}.png`, 'image/png', bytes))
 }
 
@@ -616,6 +628,7 @@ async function route(req, res) {
     if (m === 'GET' && p === '/viewer') return onViewer(req, res, url)
     if (m === 'GET' && p === '/setup') return onSetupPage(req, res, url)
     if (m === 'GET' && p === '/api/files') return onFiles(req, res)
+    if (m === 'GET' && p === '/api/choice') return onChoice(req, res)
     if (m === 'GET' && p === '/api/settings') return onViewerSettings(req, res)
     if (m === 'POST' && p === '/api/save') return onSave(req, res, url)
     if (m === 'POST' && p === '/api/snapshot') return onSnapshot(req, res)

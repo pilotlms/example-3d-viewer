@@ -12,7 +12,7 @@ What it does in a lab that installs it:
 - **Save to case** sends a reviewed copy (the model with its marks) back to the case as a new design version (or where the lab's
   "Where files go" setting says), and **Save picture** adds a picture of the view as an attachment. The case page refreshes.
 - **Data from its server** on the card: how many 3D files the case has and when a copy was last saved.
-- **Buttons** that call its server: "Choose files to open" opens Pilot's file picker and the viewer starts with those files.
+- **Buttons** that call its server: "Choose files to open" opens Pilot's file picker, and the viewer switches to those files (it asks its own server every few seconds, because Pilot doesn't reload an open page).
 - **A setup page** shown on the installed app's page in Pilot (the marker color), which tells Pilot setup is done.
 - **Connect your account**: a demo "3D Viewer account" sign-in (OAuth with PKCE), so Pilot's Connect step can be shown.
 - **Events**: install notices and case events, checked and logged (ids and types only, never patient data) at `/admin?key=...`.

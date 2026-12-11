@@ -58,7 +58,7 @@ function frame(object) {
     const box = new THREE.Box3().setFromObject(object)
     const size = box.getSize(new THREE.Vector3()).length() || 1
     const center = box.getCenter(new THREE.Vector3())
-    markSize = size / 120
+    markSize = size / 35
     controls.target.copy(center)
     camera.position.copy(center).add(new THREE.Vector3(0, -size * 0.2, size * 1.1))
     camera.near = size / 1000
@@ -78,6 +78,7 @@ async function show(file) {
     $('save').disabled = $('snapshot').disabled = true
     model.clear()
     marks.clear()
+    savedMarks = 0
     $('undo').disabled = true
     const res = await fetch(file.url)
     if (!res.ok) throw new Error(`Pilot didn't send ${file.name} (${res.status}).`)
@@ -118,14 +119,18 @@ async function show(file) {
 
 let canSave = false
 
-async function start() {
-    const settings = await call('/api/settings')
-    markColor = settings.markerColor
-    canSave = settings.canSave
+let chosen = ''
+/** Marks already in a saved copy: switching files then loses nothing. */
+let savedMarks = 0
+
+/** Fills the file menu and shows the first chosen file, or the first file. */
+async function loadFiles() {
     const list = await call('/api/files')
     files = list.files
-    if (files.length === 0) return status('This case has no STL, PLY or OBJ files yet.')
+    chosen = files.filter((f) => f.chosen).map((f) => String(f.id)).sort().join(',')
     const select = $('file')
+    select.replaceChildren()
+    if (files.length === 0) return status('This case has no STL, PLY or OBJ files yet.')
     for (const [i, f] of files.entries()) {
         const option = document.createElement('option')
         option.value = String(i)
@@ -134,8 +139,25 @@ async function start() {
     }
     const first = Math.max(0, files.findIndex((f) => f.chosen))
     select.value = String(first)
-    select.addEventListener('change', () => show(files[Number(select.value)]).catch((e) => status(e.message)))
     await show(files[first])
+}
+
+async function start() {
+    const settings = await call('/api/settings')
+    markColor = settings.markerColor
+    canSave = settings.canSave
+    $('file').addEventListener('change', () => show(files[Number($('file').value)]).catch((e) => status(e.message)))
+    await loadFiles()
+    // Pilot doesn't load this page again when someone uses the card's "Choose files to open" button (that would lose their
+    // marks), so the page asks its own server now and then whether the choice changed.
+    setInterval(async () => {
+        if (document.hidden) return
+        const now = await call('/api/choice').catch(() => null)
+        if (!now || now.chosen.map(String).sort().join(',') === chosen) return
+        // Pilot's frame allows no confirm(): with marks on, wait until they're saved or undone.
+        if (marks.children.length > savedMarks) return status('The card chose other files. Save or undo your marks to open them.')
+        await loadFiles().catch((e) => status(e.message))
+    }, 4000)
 }
 
 // --- Marks -------------------------------------------------------------------------------------------------------------
@@ -154,7 +176,7 @@ renderer.domElement.addEventListener('pointerup', (e) => {
     raycaster.setFromCamera(new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1), camera)
     const hit = raycaster.intersectObject(model, true)[0]
     if (!hit) return
-    const mark = new THREE.Mesh(new THREE.SphereGeometry(markSize, 16, 12), new THREE.MeshStandardMaterial({ color: markColor }))
+    const mark = new THREE.Mesh(new THREE.SphereGeometry(markSize, 16, 12), new THREE.MeshStandardMaterial({ color: markColor, emissive: markColor, emissiveIntensity: 0.4 }))
     mark.position.copy(hit.point)
     marks.add(mark)
     $('undo').disabled = false
@@ -181,6 +203,7 @@ $('save').addEventListener('click', async () => {
         const name = `${file.name.replace(/\.[^.]+$/, '')} reviewed.stl`
         const saved = await call(`/api/save?name=${encodeURIComponent(name)}`, { method: 'POST', headers: { 'content-type': 'model/stl' }, body: stl })
         status(saved.where === 'design' ? `Saved as design version ${saved.version ?? ''}. The lab sends it to the customer from the case.` : `Saved ${saved.name ?? name} to the case.`)
+        savedMarks = marks.children.length
         tellPilotTheCaseChanged()
     } catch (error) {
         status(error.message)
@@ -194,7 +217,10 @@ $('snapshot').addEventListener('click', async () => {
     status('Saving a picture of this view…')
     try {
         const blob = await new Promise((resolve) => renderer.domElement.toBlob(resolve, 'image/png'))
-        const saved = await call('/api/snapshot', { method: 'POST', headers: { 'content-type': 'image/png' }, body: blob })
+        const d = new Date()
+        const pad = (n) => String(n).padStart(2, '0')
+        const at = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}.${pad(d.getMinutes())}`
+        const saved = await call(`/api/snapshot?at=${encodeURIComponent(at)}`, { method: 'POST', headers: { 'content-type': 'image/png' }, body: blob })
         status(`Saved "${saved.name}" to the case's attachments.`)
         tellPilotTheCaseChanged()
     } catch (error) {

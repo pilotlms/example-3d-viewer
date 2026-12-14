@@ -2,6 +2,8 @@
 //   /pilot/webhook  install notices and the lab's events (signed)
 //   /pilot/card     data for the card on the case page (card.load, signed)
 //   /pilot/action   the card's buttons (card.action, signed)
+//   /pilot/batch    the "Check scans" batch action on the Cases page (batch.run, signed): checks each case's scans and
+//                   adds a report to the case
 //   /viewer         the page embedded in the card (opened with pilot_token), which opens the case's scans in 3D and
 //                   saves a reviewed copy back to the case
 //   /setup          the setup page shown on the installed app's page in Pilot
@@ -244,6 +246,86 @@ async function onCardAction(req, res) {
         default:
             return json(res, 400, { message: 'This button does nothing in this version of the app.' })
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The batch action: "Check scans" on many cases at once, from the Cases page.
+// Pilot sends the cases with 4-hour links to their scans and waits up to 10 seconds, so we answer at once and work in the
+// background: mark each case working, download its scans, add a report to the case, and say done or needs review.
+
+const MAX_BATCH_CASES = 50
+
+async function onBatch(req, res) {
+    const body = await signedJson(req, res, 4 * 1024 * 1024)
+    if (!body) return
+    if (body.type !== 'batch.run' || body.action !== 'check_scans') return json(res, 400, { error: 'This app has no such batch action.' })
+    const cases = (Array.isArray(body.cases) ? body.cases : []).slice(0, MAX_BATCH_CASES)
+    const fresh = recordEvent(req.headers['x-pilot-delivery'] ?? body.id, { type: body.type, installationId: body.installationId, cases: cases.length })
+    json(res, 200, { message: `Checking the scans of ${cases.length} case${cases.length === 1 ? '' : 's'}.` })
+    if (fresh) checkCases(body.installationId, body.runId, cases).catch((e) => console.error('batch', e.message))
+}
+
+/** Tells Pilot what happened to some of the run's cases. */
+const report = (installationId, runId, results) => api(installationId, 'POST', `/apps/batch-runs/${encodeURIComponent(runId)}/results`, { results })
+
+async function checkCases(installationId, runId, cases) {
+    await report(installationId, runId, cases.map((c) => ({ caseId: c.caseId, status: 'working', message: 'Checking scans…' })))
+    for (const c of cases) {
+        let result
+        try {
+            result = await checkCase(installationId, c)
+        } catch (error) {
+            console.error('batch case', error.message)
+            result = { caseId: c.caseId, status: 'failed', message: 'Could not check the scans. Run it again.' }
+        }
+        await report(installationId, runId, [result])
+    }
+}
+
+async function checkCase(installationId, c) {
+    const scans = (Array.isArray(c.files) ? c.files : []).filter(
+        (f) => f.source === 'scan' && MODEL_EXTENSIONS.includes(String(f.name).split('.').pop()?.toLowerCase()),
+    )
+    if (scans.length === 0) return { caseId: c.caseId, status: 'needs_review', message: 'No 3D scans on the case.' }
+
+    const lines = [`Scan check for case ${c.caseNumber}`, `Checked ${new Date().toISOString()} by the 3D Viewer example app.`, '']
+    const problems = []
+    for (const f of scans.slice(0, 20)) {
+        const bytes = await download(f.url)
+        const triangles = triangleCount(f.name, bytes)
+        lines.push(`${f.name}${f.scanType ? ` (${f.scanType})` : ''}: ${(bytes.length / 1024 / 1024).toFixed(1)} MB${triangles == null ? '' : `, ${triangles.toLocaleString('en-US')} triangles`}`)
+        if (triangles === 0) problems.push(`${f.name} is empty`)
+    }
+    const types = scans.map((f) => String(f.scanType ?? '').toLowerCase())
+    for (const jaw of ['upper', 'lower']) if (!types.some((t) => t.includes(jaw))) problems.push(`no ${jaw} scan`)
+    lines.push('', problems.length ? `Needs a look: ${problems.join(', ')}.` : 'Looks complete: upper and lower scans, none empty.')
+
+    // Files back into Pilot: the report goes on the case as an attachment.
+    await saveAttachment(installationId, c.caseId, 'Scan check.txt', 'text/plain', Buffer.from(lines.join('\n') + '\n'))
+    return problems.length
+        ? { caseId: c.caseId, status: 'needs_review', message: `${problems.join(', ')}. Report attached.`.replace(/^./, (x) => x.toUpperCase()) }
+        : { caseId: c.caseId, status: 'done', message: `${scans.length} scan${scans.length === 1 ? '' : 's'} checked. Report attached.` }
+}
+
+/** Downloads a file from a link Pilot sent. Only Pilot's own links: anything else in a request is not ours to fetch. */
+async function download(url) {
+    const pilot = new URL(config.api).origin
+    if (new URL(url).origin !== pilot) throw new Error('not a Pilot link')
+    const res = await fetch(url, { signal: AbortSignal.timeout(120_000) })
+    if (!res.ok) throw new Error(`download: ${res.status}`)
+    const bytes = Buffer.from(await res.arrayBuffer())
+    if (bytes.length > MAX_MODEL_BYTES) throw new Error('file too large')
+    return bytes
+}
+
+/** Triangles in an STL (binary or text), or null for other formats. */
+function triangleCount(name, bytes) {
+    if (!/\.stl$/i.test(name)) return null
+    if (bytes.length >= 84) {
+        const count = bytes.readUInt32LE(80)
+        if (84 + count * 50 === bytes.length) return count
+    }
+    return (bytes.toString('latin1').match(/facet normal/g) ?? []).length
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -625,6 +707,7 @@ async function route(req, res) {
     }
     if (m === 'POST' && p === '/pilot/card') return onCardLoad(req, res)
     if (m === 'POST' && p === '/pilot/action') return onCardAction(req, res)
+    if (m === 'POST' && p === '/pilot/batch') return onBatch(req, res)
     if (m === 'GET' && p === '/viewer') return onViewer(req, res, url)
     if (m === 'GET' && p === '/setup') return onSetupPage(req, res, url)
     if (m === 'GET' && p === '/api/files') return onFiles(req, res)

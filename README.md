@@ -12,6 +12,7 @@ What it does in a lab that installs it:
 - **Save to case** sends a reviewed copy (the model with its marks) back to the case as a new design version (or where the lab's
   "Where files go" setting says), and **Save picture** adds a picture of the view as an attachment. The case page refreshes.
 - **Data from its server** on the card: how many 3D files the case has and when a copy was last saved.
+- **A batch action on the Cases page**: select cases, then **Actions** > **Check scans**. Pilot sends the app the cases with links to their scans; the app downloads them, adds a "Scan check.txt" report to each case, and reports each case as done or needs review, which the lab sees in Pilot.
 - **Buttons** that call its server: "Choose files to open" opens Pilot's file picker, and the viewer switches to those files (it asks its own server every few seconds, because Pilot doesn't reload an open page).
 - **A setup page** shown on the installed app's page in Pilot (the marker color), which tells Pilot setup is done.
 - **Connect your account**: a demo "3D Viewer account" sign-in (OAuth with PKCE), so Pilot's Connect step can be shown.
@@ -22,6 +23,7 @@ What it does in a lab that installs it:
 | `POST /pilot/webhook` | Install notices and events (signature checked, duplicates ignored) |
 | `POST /pilot/card` | `card.load`: the card's data |
 | `POST /pilot/action` | `card.action`: the card's buttons |
+| `POST /pilot/batch` | `batch.run`: the Check scans batch action (answers at once, then reports each case) |
 | `GET /viewer` | The page in the card (needs Pilot's `pilot_token`) |
 | `GET /setup` | The setup page (needs Pilot's `pilot_token`) |
 | `/oauth/authorize`, `/oauth/token` | The demo account sign-in |
@@ -43,7 +45,8 @@ Pilot only calls https addresses it can reach, so run it on a public https addre
    secret. Until Pilot lists it, only your own lab can install it.
 2. `npm install`, then copy `.env.example` to `.env` and fill it in.
 3. `npm run dev`. In the app's builder, set the webhook address (`/pilot/webhook`), the setup page (`/setup`), the card
-   (embed `/viewer`, data from your server `/pilot/card`, buttons calling `/pilot/action`) and the scopes `cases:read`,
+   (embed `/viewer`, data from your server `/pilot/card`, buttons calling `/pilot/action`), a batch action
+   named "Check scans" with the key `check_scans`, sending scans to `/pilot/batch`, and the scopes `cases:read`,
    `case_files:read` and `case_files:write`, then install it in your lab.
 4. `npm test` runs the signature and token checks.
 

@@ -14,7 +14,7 @@ What it does in a lab that installs it:
   "Where files go" setting says), and **Save picture** adds a picture of the view as an attachment. The case page refreshes.
 - **Data from its server** on the card: how many 3D files the case has and when a copy was last saved.
 - **A batch action that runs in the background**: on the Cases page, select cases, then **Actions** > **Check scans**. Pilot tells the app which cases. The app looks up each case's scans, downloads and reads them (`public/meshCheck.js`: size, triangles, holes, loose pieces; the viewer's **Holes** button runs the same code), draws the upper and lower arches from above, adds the picture ("Scan check.png") to the case's attachments and what it found as a note on the case, and reports each case as done or needs review (a missing jaw, an empty scan or more than 5 holes), which the lab sees in Pilot. It remembers the ids of its picture and note, so checking a case again replaces them instead of adding more.
-- **A batch action with its own page**: **Actions** > **Review scans** opens a form in Pilot with a row per case. Choose the upper and lower scan or upload one from your computer (it's added to the case as a new scan version), look at them in 3D, say how they look, type a note and pick a follow-up date, then **Run** does the same check on every ticked case and adds what was filled in to the case's note. Copy this one to ask people for anything before your app works on many cases (`public/batch.js`).
+- **A batch action with its own page**: **Actions** > **Review scans** opens a form in Pilot with a row per case. Choose the upper and lower scan or upload them from your computer (files picked together are added to the case as one new scan version), look at them in 3D, say how they look, type a note and pick a follow-up date, then **Run** does the same check on every ticked case and adds what was filled in to the case's note. Copy this one to ask people for anything before your app works on many cases (`public/batch.js`).
 - **Buttons** that call its server: "Choose files to open" opens Pilot's file picker, and the viewer switches to those files (it asks its own server every few seconds, because Pilot doesn't reload an open page).
 - **A setup page** shown on the installed app's page in Pilot (the marker color), which tells Pilot setup is done.
 - **Connect your account**: a demo "3D Viewer account" sign-in (OAuth with PKCE), so Pilot's Connect step can be shown.
@@ -38,7 +38,7 @@ What it does in a lab that installs it:
   (HS256 only, `iss`, `aud`, `exp`), and pages send `Content-Security-Policy: frame-ancestors <the lab's Pilot>`.
 - The app's Pilot token stays on the server. The viewer gets a 30-minute session bound to one installation and one case.
   The batch form gets a 4-hour session bound to one run, and can only reach that run's cases.
-- An uploaded scan goes from the browser straight to Pilot's storage, to a one-time address the server asks Pilot for, so big files never pass through this server.
+- Uploaded scans go from the browser straight to Pilot's storage, each to a one-time address the server asks Pilot for, so big files never pass through this server.
 - File links chosen in Pilot are never trusted: the server looks the files up again with its own token.
 - No patient data is stored (only ids, such as the note and picture a check added). `npm test` covers forged, changed, replayed and expired requests and tokens.
 

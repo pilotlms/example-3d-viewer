@@ -491,8 +491,8 @@ const scanChoice = (f) => ({ id: String(f.id), name: f.version ? `${f.name} · v
 const uploads = new Map()
 
 /**
- * "Upload a scan", step 1: asks Pilot for a one-time address for the file. The page sends the file there itself, so a big
- * scan doesn't pass through this server (hosts such as Cloud Run refuse requests over 32 MB).
+ * "Upload scans", step 1: asks Pilot for a one-time address for each file. The page sends the files there itself, so big
+ * scans don't pass through this server (hosts such as Cloud Run refuse requests over 32 MB).
  */
 async function onBatchUpload(req, res) {
     const session = batchSession(req, res)
@@ -500,40 +500,48 @@ async function onBatchUpload(req, res) {
     const body = await jsonBody(req)
     const c = await caseInRun(session, body.caseId)
     if (!c) return json(res, 404, { message: "This case isn't in the run." })
-    const fileName = cleanName(body.name, 'scan')
-    const size = Number(body.size)
-    if (!MODEL_EXTENSIONS.includes(fileName.split('.').pop().toLowerCase())) return json(res, 400, { message: 'Choose an STL, PLY or OBJ file.' })
-    if (!Number.isInteger(size) || size <= 0) return json(res, 400, { message: 'That file is empty.' })
-    if (size > MAX_MODEL_BYTES) return json(res, 400, { message: `That file is over ${MAX_MODEL_BYTES / 1024 / 1024} MB.` })
+    const files = (Array.isArray(body.files) ? body.files : []).map((f) => ({ fileName: cleanName(f?.name, 'scan'), contentType: UPLOAD_TYPE, size: Number(f?.size) }))
+    if (!files.length || files.length > MAX_UPLOADS) return json(res, 400, { message: `Choose 1 to ${MAX_UPLOADS} files.` })
+    for (const { fileName, size } of files) {
+        if (!MODEL_EXTENSIONS.includes(fileName.split('.').pop().toLowerCase())) return json(res, 400, { message: `${fileName} isn't an STL, PLY or OBJ file.` })
+        if (!Number.isInteger(size) || size <= 0) return json(res, 400, { message: `${fileName} is empty.` })
+        if (size > MAX_MODEL_BYTES) return json(res, 400, { message: `${fileName} is over ${MAX_MODEL_BYTES / 1024 / 1024} MB.` })
+    }
+    // Pilot tells the files of one version apart by name.
+    if (new Set(files.map((f) => f.fileName.toLowerCase())).size < files.length) return json(res, 400, { message: 'Two of the files have the same name. Rename one and try again.' })
     let start
     try {
-        start = await api(session.installationId, 'POST', `/cases/${encodeURIComponent(c.caseId)}/case-scans/initiate-upload`, { files: [{ fileName, contentType: UPLOAD_TYPE, size }] })
+        start = await api(session.installationId, 'POST', `/cases/${encodeURIComponent(c.caseId)}/case-scans/initiate-upload`, { files })
     } catch (error) {
         if (error.status === 403) return json(res, 403, { message: "Approve the app's access to change case files to upload scans." })
         throw error
     }
     const id = crypto.randomBytes(24).toString('base64url')
-    uploads.set(id, { expiresAt: Date.now() + 60 * 60_000, runId: session.runId, installationId: session.installationId, caseId: c.caseId, fileName, folderPath: start.folderPath, cloudPath: start.files[0].cloudPath })
-    json(res, 200, { id, url: start.files[0].uploadUrl, contentType: UPLOAD_TYPE })
+    uploads.set(id, { expiresAt: Date.now() + 60 * 60_000, runId: session.runId, installationId: session.installationId, caseId: c.caseId, folderPath: start.folderPath, files: start.files.map((f) => ({ fileName: f.fileName, cloudPath: f.cloudPath })) })
+    json(res, 200, { id, urls: start.files.map((f) => f.uploadUrl), contentType: UPLOAD_TYPE }) // in the order of the files
 }
 
 const UPLOAD_TYPE = 'application/octet-stream'
+const MAX_UPLOADS = 10
 
-/** Step 2, once the file is in storage: Pilot adds it to the case as a new scan version. */
+/** Step 2, once the files are in storage: Pilot adds them to the case, together, as one new scan version. */
 async function onBatchUploaded(req, res) {
     const session = batchSession(req, res)
     if (!session) return
     const body = await jsonBody(req)
     const upload = uploads.get(body.id)
-    if (!upload || upload.runId !== session.runId || upload.installationId !== session.installationId) return json(res, 404, { message: 'Upload the scan again.' })
-    uploads.delete(body.id) // once: a second call would add the scan twice
-    const { installationId, caseId, fileName, folderPath, cloudPath } = upload
+    if (!upload || upload.runId !== session.runId || upload.installationId !== session.installationId) return json(res, 404, { message: 'Upload the scans again.' })
+    uploads.delete(body.id) // once: a second call would add the scans twice
+    const { installationId, caseId, folderPath, files } = upload
     const before = new Set((await scansOf(installationId, caseId)).map((f) => String(f.id)))
-    await api(installationId, 'POST', `/cases/${encodeURIComponent(caseId)}/case-scans/complete-upload`, { folderPath, files: [{ fileName, cloudPath, plyHasVertexColors: body.colors === true }] })
+    await api(installationId, 'POST', `/cases/${encodeURIComponent(caseId)}/case-scans/complete-upload`, {
+        folderPath,
+        files: files.map((f, i) => ({ ...f, plyHasVertexColors: body.colors?.[i] === true })),
+    })
     cardCache.delete(`${installationId}:${caseId}`)
     const scans = await scansOf(installationId, caseId)
-    const added = scans.find((f) => !before.has(String(f.id)) && f.name === fileName)
-    json(res, 200, { scans: scans.map(scanChoice), added: added ? { id: String(added.id), jaw: jawOf(added) } : null })
+    const added = scans.filter((f) => !before.has(String(f.id)) && files.some((u) => u.fileName === f.name))
+    json(res, 200, { scans: scans.map(scanChoice), added: added.map((f) => ({ id: String(f.id), name: f.name, jaw: jawOf(f) })) })
 }
 
 /** The case page's viewer for one of the run's cases, inside our page: an address that works once, for a minute. */

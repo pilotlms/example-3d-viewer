@@ -296,7 +296,8 @@ async function checkCase(installationId, c) {
         lines.push(`${f.name}${f.scanType ? ` (${f.scanType})` : ''}: ${(bytes.length / 1024 / 1024).toFixed(1)} MB${triangles == null ? '' : `, ${triangles.toLocaleString('en-US')} triangles`}`)
         if (triangles === 0) problems.push(`${f.name} is empty`)
     }
-    const types = scans.map((f) => String(f.scanType ?? '').toLowerCase())
+    // The jaw is in the scan type when the lab set one, and in the file name scanners give it (UpperJaw.ply, lower_jaw_….stl).
+    const types = scans.map((f) => `${f.scanType ?? ''} ${f.name ?? ''}`.toLowerCase())
     for (const jaw of ['upper', 'lower']) if (!types.some((t) => t.includes(jaw))) problems.push(`no ${jaw} scan`)
     lines.push('', problems.length ? `Needs a look: ${problems.join(', ')}.` : 'Looks complete: upper and lower scans, none empty.')
 

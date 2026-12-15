@@ -8,11 +8,12 @@ back, a setup page, and the Connect sign-in. Start your own app by copying it.
 What it does in a lab that installs it:
 
 - **A card on the case page** with a 3D viewer (an embedded page) that opens the case's STL, PLY and OBJ files. People turn and
-  zoom the scan and put marks on it.
+  zoom the scan, open the upper and lower scans together (and hide either one), put marks on it, measure between two points
+  in mm, and see its holes.
 - **Save to case** sends a reviewed copy (the model with its marks) back to the case as a new design version (or where the lab's
   "Where files go" setting says), and **Save picture** adds a picture of the view as an attachment. The case page refreshes.
 - **Data from its server** on the card: how many 3D files the case has and when a copy was last saved.
-- **A batch action on the Cases page**: select cases, then **Actions** > **Check scans**. Pilot sends the app the cases with links to their scans. The app downloads and reads each scan (`src/scanCheck.js`: size, triangles, holes, loose pieces), draws the upper and lower arches from above, adds "Scan check.png" and a "Scan check.txt" report to each case, and reports each case as done or needs review (a missing jaw, an empty scan or more than 5 holes), which the lab sees in Pilot.
+- **A batch action on the Cases page**: select cases, then **Actions** > **Check scans**. Pilot sends the app the cases with links to their scans. The app downloads and reads each scan (`public/meshCheck.js`: size, triangles, holes, loose pieces; the viewer's **Holes** button runs the same code), draws the upper and lower arches from above, adds the picture ("Scan check.png") to the case's attachments and what it found as a note on the case, and reports each case as done or needs review (a missing jaw, an empty scan or more than 5 holes), which the lab sees in Pilot. It remembers the ids of its picture and note, so checking a case again replaces them instead of adding more.
 - **Buttons** that call its server: "Choose files to open" opens Pilot's file picker, and the viewer switches to those files (it asks its own server every few seconds, because Pilot doesn't reload an open page).
 - **A setup page** shown on the installed app's page in Pilot (the marker color), which tells Pilot setup is done.
 - **Connect your account**: a demo "3D Viewer account" sign-in (OAuth with PKCE), so Pilot's Connect step can be shown.
@@ -35,7 +36,7 @@ What it does in a lab that installs it:
   (HS256 only, `iss`, `aud`, `exp`), and pages send `Content-Security-Policy: frame-ancestors <the lab's Pilot>`.
 - The app's Pilot token stays on the server. The viewer gets a 30-minute session bound to one installation and one case.
 - File links chosen in Pilot are never trusted: the server looks the files up again with its own token.
-- No patient data is stored. `npm test` covers forged, changed, replayed and expired requests and tokens.
+- No patient data is stored (only ids, such as the note and picture a check added). `npm test` covers forged, changed, replayed and expired requests and tokens.
 
 ## Run it locally
 
@@ -47,7 +48,7 @@ Pilot only calls https addresses it can reach, so run it on a public https addre
 3. `npm run dev`. In the app's builder, set the webhook address (`/pilot/webhook`), the setup page (`/setup`), the card
    (embed `/viewer`, data from your server `/pilot/card`, buttons calling `/pilot/action`), a batch action
    named "Check scans" with the key `check_scans`, sending scans to `/pilot/batch`, and the scopes `cases:read`,
-   `case_files:read` and `case_files:write`, then install it in your lab.
+   `cases:write` (the batch action's note), `case_files:read` and `case_files:write`, then install it in your lab.
 4. `npm test` runs the signature and token checks.
 
 ## Deploy

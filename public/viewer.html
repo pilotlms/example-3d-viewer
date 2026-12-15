@@ -14,8 +14,14 @@
 <body class="viewer">
 <header class="bar">
   <select id="file" aria-label="File to show"></select>
+  <span id="jaws" class="group" hidden>
+    <button id="show-upper" aria-pressed="true" title="Show or hide the upper jaw">Upper</button>
+    <button id="show-lower" aria-pressed="true" title="Show or hide the lower jaw">Lower</button>
+  </span>
   <button id="mark" aria-pressed="false" title="Click the model to put a mark on it">Mark</button>
-  <button id="undo" disabled>Undo mark</button>
+  <button id="measure" aria-pressed="false" title="Click two points to measure the distance between them">Measure</button>
+  <button id="holes" aria-pressed="false" title="Show the holes in the scan">Holes</button>
+  <button id="undo" disabled title="Take back the last mark or measurement">Undo</button>
   <span class="grow"></span>
   <button id="snapshot" disabled>Save picture</button>
   <button id="save" class="primary" disabled>Save to case</button>

@@ -6,7 +6,7 @@ import path from 'node:path'
 const dir = process.env.DATA_DIR ?? path.resolve('data')
 const file = path.join(dir, 'store.json')
 
-const empty = () => ({ installations: {}, events: [], deliveries: [], viewed: {}, queued: {}, accounts: {}, codes: {}, grants: {} })
+const empty = () => ({ installations: {}, events: [], deliveries: [], viewed: {}, queued: {}, accounts: {}, codes: {}, grants: {}, checks: {} })
 
 let state = empty()
 try {

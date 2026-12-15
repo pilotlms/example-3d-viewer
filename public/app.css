@@ -19,6 +19,10 @@ td, th { border-bottom: 1px solid var(--border); padding: 4px 6px; text-align: l
 .bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px; border-bottom: 1px solid var(--border); align-items: center; }
 .bar select { max-width: 45%; }
 .grow { flex: 1; }
+.group { display: inline-flex; gap: 0; }
+.group button:first-child { border-radius: 6px 0 0 6px; }
+.group button:last-child { border-radius: 0 6px 6px 0; border-left: 0; }
+[hidden] { display: none !important; }
 #stage { flex: 1; min-height: 160px; position: relative; touch-action: none; }
 #stage canvas { display: block; width: 100%; height: 100%; }
 #status { margin: 0; padding: 4px 8px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--border); }

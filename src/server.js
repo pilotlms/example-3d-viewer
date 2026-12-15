@@ -16,6 +16,7 @@ import https from 'node:https'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { api, config, forgetToken, PilotError, putBytes, verifyPageToken, verifySignature } from './pilot.js'
+import { jawOf } from '../public/meshCheck.js'
 import { loadMesh, measure, renderPng } from './scanCheck.js'
 import { recordEvent, store } from './store.js'
 
@@ -252,7 +253,7 @@ async function onCardAction(req, res) {
 // ---------------------------------------------------------------------------------------------------------------------
 // The batch action: "Check scans" on many cases at once, from the Cases page.
 // Pilot sends the cases with 4-hour links to their scans and waits up to 10 seconds, so we answer at once and work in the
-// background: mark each case working, then measure its scans, add a picture of them and a report to the case, and say done or needs review.
+// background: mark each case working, then measure its scans, add a picture of them and a note to the case, and say done or needs review.
 
 const MAX_BATCH_CASES = 50
 
@@ -285,23 +286,13 @@ async function checkCases(installationId, runId, cases) {
 
 const MAX_HOLES = 5
 
-/** Which jaw a scan is: the scan type when the lab set one, or the file name scanners give it (UpperJaw.ply, lower_jaw_….stl, …_u.ply). */
-function jawOf(f) {
-    const text = `${f.scanType ?? ''} ${f.name ?? ''}`.toLowerCase()
-    if (/design|restoration/.test(text)) return null
-    // Some scanners only end the name with _u or _l (shell_occlusion_u.ply).
-    if (/upper|maxill|[_-]u\.\w+$/.test(text)) return 'upper'
-    if (/lower|mandib|[_-]l\.\w+$/.test(text)) return 'lower'
-    return null
-}
-
 async function checkCase(installationId, c) {
     const scans = (Array.isArray(c.files) ? c.files : [])
         .filter((f) => f.source === 'scan' && MODEL_EXTENSIONS.includes(String(f.name).split('.').pop()?.toLowerCase()))
         .slice(0, 20)
     if (scans.length === 0) return { caseId: c.caseId, status: 'needs_review', message: 'No 3D scans on the case.' }
 
-    const lines = [`Scan check for case ${c.caseNumber}`, `Checked ${new Date().toISOString()} by the 3D Viewer example app.`, '']
+    const lines = []
     const problems = []
     const jaws = {} // the biggest readable scan of each jaw, for the preview
     let firstTwo = []
@@ -313,20 +304,20 @@ async function checkCase(installationId, c) {
         } catch {
             mesh = null
         }
-        const label = `${f.name}${f.scanType ? ` (${f.scanType})` : ''}`
+        const jaw = jawOf(f)
+        const label = `**${noMarkdown(f.name)}**${jaw ? ` (${jaw})` : ''}`
         if (!mesh) {
-            lines.push(`${label}: ${(bytes.length / 1024 / 1024).toFixed(1)} MB, could not be read`)
-            problems.push(`${f.name} could not be read`)
+            lines.push(`- ${label}: ${(bytes.length / 1024 / 1024).toFixed(1)} MB, could not be read`)
+            problems.push(`the file ${f.name} could not be read`)
             continue
         }
         const m = measure(mesh)
-        const jaw = jawOf(f)
+        const plural = (n, word) => `${n.toLocaleString('en-US')} ${word}${n === 1 ? '' : 's'}`
         lines.push(
-            `${label}${jaw ? `, ${jaw} jaw` : ''}`,
-            `  ${(bytes.length / 1024 / 1024).toFixed(1)} MB, ${m.triangles.toLocaleString('en-US')} triangles, ${m.sizeMm.join(' x ')} mm`,
-            `  ${m.holes} hole${m.holes === 1 ? '' : 's'}, ${m.pieces} piece${m.pieces === 1 ? '' : 's'}${m.looseBits ? ` (${m.looseBits} loose bit${m.looseBits === 1 ? '' : 's'})` : ''}`,
+            `- ${label}: ${plural(m.triangles, 'triangle')}, ${m.sizeMm.join(' x ')} mm, ${plural(m.holes, 'hole')}, ${plural(m.pieces, 'piece')}` +
+                (m.looseBits ? ` (${plural(m.looseBits, 'loose bit')})` : ''),
         )
-        if (m.triangles < 100) problems.push(`${f.name} is empty`)
+        if (m.triangles < 100) problems.push(`the file ${f.name} is empty`)
         else {
             if (jaw && m.holes > MAX_HOLES) problems.push(`${m.holes} holes in the ${jaw} scan`)
             if (jaw && (!jaws[jaw] || jaws[jaw].m.triangles < m.triangles)) jaws[jaw] = { mesh, m }
@@ -334,21 +325,56 @@ async function checkCase(installationId, c) {
         }
     }
     for (const jaw of ['upper', 'lower']) if (!jaws[jaw]) problems.push(`no ${jaw} scan`)
-    lines.push('', problems.length ? `Needs a look: ${problems.join(', ')}.` : 'Looks complete: upper and lower scans, few holes.')
-
-    // Files back into Pilot: a picture of the scans from above, and the report, go on the case as attachments.
-    const shown = jaws.upper || jaws.lower ? ['upper', 'lower'].filter((j) => jaws[j]).map((j) => jaws[j].mesh) : firstTwo
-    const attached = []
-    if (shown.length) {
-        await saveAttachment(installationId, c.caseId, 'Scan check.png', 'image/png', renderPng(shown))
-        attached.push('preview')
-    }
-    await saveAttachment(installationId, c.caseId, 'Scan check.txt', 'text/plain', Buffer.from(lines.join('\n') + '\n'))
-    attached.push('report')
-    const added = `${attached.join(' and ').replace(/^./, (x) => x.toUpperCase())} attached.`
-    if (problems.length) return { caseId: c.caseId, status: 'needs_review', message: `${problems.join(', ')}. ${added}`.replace(/^./, (x) => x.toUpperCase()) }
     const holes = (jaws.upper?.m.holes ?? 0) + (jaws.lower?.m.holes ?? 0)
-    return { caseId: c.caseId, status: 'done', message: `Upper and lower look complete (${holes} hole${holes === 1 ? '' : 's'}). ${added}` }
+
+    // Back into Pilot: a picture of the scans from above as an attachment, and what the check found as a note. The app
+    // remembers both, so checking the case again replaces its picture and updates its note instead of adding more.
+    const key = `${installationId}:${c.caseId}`
+    const before = store.get().checks[key] ?? {}
+    const shown = jaws.upper || jaws.lower ? ['upper', 'lower'].filter((j) => jaws[j]).map((j) => jaws[j].mesh) : firstTwo
+    const remember = (ids) => store.change((s) => (s.checks[key] = { ...s.checks[key], ...ids }))
+    const pictureId = shown.length ? (await saveAttachment(installationId, c.caseId, 'Scan check.png', 'image/png', renderPng(shown))).id : null
+    remember({ pictureId })
+    if (before.pictureId) await api(installationId, 'DELETE', `/case-attachments/${encodeURIComponent(before.pictureId)}`).catch(() => {}) // the lab may have deleted it already
+    const text = [
+        problems.length ? `**Scan check: needs a look.** ${noMarkdown(sentence(problems.join(', ')))}.` : `**Scan check: upper and lower look complete** (${holes} hole${holes === 1 ? '' : 's'}).`,
+        '',
+        ...lines,
+        '',
+        `${pictureId ? 'The picture of the arches is **Scan check.png** in the attachments. ' : ''}The 3D Viewer app updates this note each time it checks the case.`,
+    ].join('\n')
+    const note = await saveNote(installationId, c.caseId, before.noteId, text, problems.length ? '#ffedd5' : '#dcfce7')
+    if (note.id) remember({ noteId: note.id })
+
+    const done = [pictureId && 'picture attached', note.id && (note.updated ? 'note updated' : 'note added')].filter(Boolean)
+    const tail = [done.length ? `${sentence(done.join(', '))}.` : '', note.problem ?? ''].filter(Boolean).join(' ')
+    if (problems.length) return { caseId: c.caseId, status: 'needs_review', message: `${sentence(problems.join(', '))}. ${tail}`.trim() }
+    return { caseId: c.caseId, status: 'done', message: `Upper and lower look complete (${holes} hole${holes === 1 ? '' : 's'}). ${tail}`.trim() }
+}
+
+const sentence = (text) => text.replace(/^./, (x) => x.toUpperCase())
+/** File names go into the note as text, not Markdown. */
+const noMarkdown = (text) => String(text).replace(/[\\`*_[\]<>#|]/g, (x) => `\\${x}`)
+
+/**
+ * Adds the check's note to the case, or updates the one it added last time. Notes need the app's "cases:write" access:
+ * a lab that hasn't approved it yet still gets the picture and the result, and the result says what's missing.
+ */
+async function saveNote(installationId, caseId, noteId, text, color) {
+    try {
+        if (noteId) {
+            const updated = await api(installationId, 'PATCH', `/cases/${encodeURIComponent(caseId)}/notes/${encodeURIComponent(noteId)}`, { text, color }).catch((e) => {
+                if (e.status === 404) return null // the lab deleted it: add a new one
+                throw e
+            })
+            if (updated) return { id: updated.id ?? noteId, updated: true }
+        }
+        const created = await api(installationId, 'POST', `/cases/${encodeURIComponent(caseId)}/notes`, { text, color })
+        return { id: created?.id ?? null }
+    } catch (error) {
+        if (error.status === 403) return { id: null, problem: 'Approve the app\'s access to change cases to get the note too.' }
+        throw error
+    }
 }
 
 /** Downloads a file from a link Pilot sent. Only Pilot's own links: anything else in a request is not ours to fetch. */
@@ -490,8 +516,8 @@ async function onSave(req, res, url) {
 async function saveAttachment(installationId, caseId, fileName, contentType, bytes) {
     const start = await api(installationId, 'POST', `/cases/${caseId}/attachments/initiate-upload`, { fileName, size: bytes.length, contentType })
     await putBytes(start.uploadUrl, bytes, contentType)
-    await api(installationId, 'POST', `/cases/${caseId}/attachments/complete-upload`, { fileKey: start.fileKey, fileName })
-    return { where: 'attachment', name: fileName }
+    const added = await api(installationId, 'POST', `/cases/${caseId}/attachments/complete-upload`, { fileKey: start.fileKey, fileName })
+    return { where: 'attachment', name: fileName, id: added?.id ?? null }
 }
 
 async function onSnapshot(req, res) {
@@ -715,12 +741,12 @@ function onAdmin(res, url) {
 
 const STATIC_TYPES = { '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' }
 
-function serveFile(res, base, relative) {
+function serveFile(res, base, relative, caching) {
     const file = path.resolve(base, relative)
     if (!file.startsWith(base + path.sep) || !STATIC_TYPES[path.extname(file)] || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
         return send(res, 404, 'Not found', { 'content-type': 'text/plain' })
     }
-    send(res, 200, fs.readFileSync(file), { 'content-type': STATIC_TYPES[path.extname(file)], 'cache-control': 'public, max-age=3600' })
+    send(res, 200, fs.readFileSync(file), { 'content-type': STATIC_TYPES[path.extname(file)], 'cache-control': caching })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -753,8 +779,8 @@ async function route(req, res) {
     if (m === 'GET' && p === '/oauth/authorize') return onAuthorizePage(req, res, url)
     if (m === 'POST' && p === '/oauth/authorize') return onAuthorizeDecision(req, res)
     if (m === 'POST' && p === '/oauth/token') return onToken(req, res)
-    if (m === 'GET' && p.startsWith('/static/')) return serveFile(res, path.join(root, 'public'), p.slice('/static/'.length))
-    if (m === 'GET' && p.startsWith('/vendor/three/')) return serveFile(res, path.join(root, 'node_modules/three'), p.slice('/vendor/three/'.length))
+    if (m === 'GET' && p.startsWith('/static/')) return serveFile(res, path.join(root, 'public'), p.slice('/static/'.length), 'no-cache') // a new deploy's page needs its own scripts at once
+    if (m === 'GET' && p.startsWith('/vendor/three/')) return serveFile(res, path.join(root, 'node_modules/three'), p.slice('/vendor/three/'.length), 'public, max-age=3600')
     send(res, 404, 'Not found', { 'content-type': 'text/plain' })
 }
 

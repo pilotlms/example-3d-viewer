@@ -1,11 +1,12 @@
 // What the "Check scans" batch action does with each scan, on the app's own server: read the mesh, measure it (size,
-// triangles, holes, loose pieces) and draw a preview of it from above. Plain JavaScript and three's file loaders, so it
-// runs anywhere Node does; a real app would do its own analysis here.
+// triangles, holes, loose pieces, in public/meshCheck.js, which the viewer uses too) and draw a preview of it from above.
+// Plain JavaScript and three's file loaders, so it runs anywhere Node does; a real app would do its own analysis here.
 import zlib from 'node:zlib'
 import { PLYLoader } from 'three/addons/loaders/PLYLoader.js'
 import { STLLoader } from 'three/addons/loaders/STLLoader.js'
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js'
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js'
+export { measure } from '../public/meshCheck.js'
 
 /** Reads a PLY, STL or OBJ file into a mesh: shared vertices, triangles and (when the file has them) vertex colors. */
 export function loadMesh(name, bytes) {
@@ -26,84 +27,6 @@ export function loadMesh(name, bytes) {
     if (!positions || !geometry.index) return null
     const colors = geometry.getAttribute('color')
     return { positions, index: geometry.index.array, colors: colors && colors.itemSize >= 3 ? { array: colors.array, size: colors.itemSize } : null }
-}
-
-/** Union-find over vertex numbers. */
-function groups(count) {
-    const parent = new Int32Array(count)
-    for (let i = 0; i < count; i++) parent[i] = i
-    const find = (x) => {
-        while (parent[x] !== x) x = parent[x] = parent[parent[x]]
-        return x
-    }
-    return { find, join: (a, b) => (parent[find(a)] = find(b)) }
-}
-
-/**
- * Size (mm), triangles, holes and loose pieces. A scan is an open surface, so its outer border is one ring of open edges;
- * every other ring is a hole.
- */
-export function measure(mesh) {
-    const { positions: p, index } = mesh
-    const vertices = p.length / 3
-    const triangles = index.length / 3
-    const min = [Infinity, Infinity, Infinity]
-    const max = [-Infinity, -Infinity, -Infinity]
-    for (let i = 0; i < p.length; i += 3)
-        for (let k = 0; k < 3; k++) {
-            if (p[i + k] < min[k]) min[k] = p[i + k]
-            if (p[i + k] > max[k]) max[k] = p[i + k]
-        }
-
-    // Each edge, as one number, once per triangle it's on: an edge on only one triangle is open.
-    const edges = new Float64Array(triangles * 3)
-    const pieces = groups(vertices)
-    for (let t = 0; t < triangles; t++) {
-        const a = index[t * 3]
-        const b = index[t * 3 + 1]
-        const c = index[t * 3 + 2]
-        edges[t * 3] = a < b ? a * vertices + b : b * vertices + a
-        edges[t * 3 + 1] = b < c ? b * vertices + c : c * vertices + b
-        edges[t * 3 + 2] = c < a ? c * vertices + a : a * vertices + c
-        pieces.join(a, b)
-        pieces.join(b, c)
-    }
-    edges.sort()
-    const rings = groups(vertices)
-    const onRing = new Uint8Array(vertices)
-    let openEdges = 0
-    for (let i = 0; i < edges.length; ) {
-        let j = i + 1
-        while (j < edges.length && edges[j] === edges[i]) j++
-        if (j - i === 1) {
-            openEdges++
-            const a = Math.floor(edges[i] / vertices)
-            const b = edges[i] - a * vertices
-            rings.join(a, b)
-            onRing[a] = onRing[b] = 1
-        }
-        i = j
-    }
-    const ringRoots = new Set()
-    for (let v = 0; v < vertices; v++) if (onRing[v]) ringRoots.add(rings.find(v))
-
-    // Pieces: groups of connected triangles. Tiny ones (under 1% of the scan) are loose bits the scanner picked up.
-    const size = new Map()
-    for (let t = 0; t < triangles; t++) {
-        const root = pieces.find(index[t * 3])
-        size.set(root, (size.get(root) ?? 0) + 1)
-    }
-    const looseBits = [...size.values()].filter((n) => n < triangles * 0.01).length
-
-    return {
-        triangles,
-        vertices,
-        sizeMm: [0, 1, 2].map((k) => (triangles ? Math.round((max[k] - min[k]) * 10) / 10 : 0)),
-        openEdges,
-        holes: Math.max(0, ringRoots.size - 1),
-        pieces: size.size,
-        looseBits,
-    }
 }
 
 const TILE = 420

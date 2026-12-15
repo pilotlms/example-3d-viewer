@@ -12,7 +12,7 @@ What it does in a lab that installs it:
 - **Save to case** sends a reviewed copy (the model with its marks) back to the case as a new design version (or where the lab's
   "Where files go" setting says), and **Save picture** adds a picture of the view as an attachment. The case page refreshes.
 - **Data from its server** on the card: how many 3D files the case has and when a copy was last saved.
-- **A batch action on the Cases page**: select cases, then **Actions** > **Check scans**. Pilot sends the app the cases with links to their scans; the app downloads them, adds a "Scan check.txt" report to each case, and reports each case as done or needs review, which the lab sees in Pilot.
+- **A batch action on the Cases page**: select cases, then **Actions** > **Check scans**. Pilot sends the app the cases with links to their scans. The app downloads and reads each scan (`src/scanCheck.js`: size, triangles, holes, loose pieces), draws the upper and lower arches from above, adds "Scan check.png" and a "Scan check.txt" report to each case, and reports each case as done or needs review (a missing jaw, an empty scan or more than 5 holes), which the lab sees in Pilot.
 - **Buttons** that call its server: "Choose files to open" opens Pilot's file picker, and the viewer switches to those files (it asks its own server every few seconds, because Pilot doesn't reload an open page).
 - **A setup page** shown on the installed app's page in Pilot (the marker color), which tells Pilot setup is done.
 - **Connect your account**: a demo "3D Viewer account" sign-in (OAuth with PKCE), so Pilot's Connect step can be shown.

@@ -2,8 +2,8 @@
 //   /pilot/webhook  install notices and the lab's events (signed)
 //   /pilot/card     data for the card on the case page (card.load, signed)
 //   /pilot/action   the card's buttons (card.action, signed)
-//   /pilot/batch    the "Check scans" batch action on the Cases page (batch.run, signed): checks each case's scans and
-//                   adds a report to the case
+//   /pilot/batch    the "Check scans" batch action on the Cases page (batch.run, signed): measures each case's scans
+//                   (scanCheck.js) and adds a picture of them and a report to the case
 //   /viewer         the page embedded in the card (opened with pilot_token), which opens the case's scans in 3D and
 //                   saves a reviewed copy back to the case
 //   /setup          the setup page shown on the installed app's page in Pilot
@@ -16,6 +16,7 @@ import https from 'node:https'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { api, config, forgetToken, PilotError, putBytes, verifyPageToken, verifySignature } from './pilot.js'
+import { loadMesh, measure, renderPng } from './scanCheck.js'
 import { recordEvent, store } from './store.js'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -251,7 +252,7 @@ async function onCardAction(req, res) {
 // ---------------------------------------------------------------------------------------------------------------------
 // The batch action: "Check scans" on many cases at once, from the Cases page.
 // Pilot sends the cases with 4-hour links to their scans and waits up to 10 seconds, so we answer at once and work in the
-// background: mark each case working, download its scans, add a report to the case, and say done or needs review.
+// background: mark each case working, then measure its scans, add a picture of them and a report to the case, and say done or needs review.
 
 const MAX_BATCH_CASES = 50
 
@@ -282,30 +283,72 @@ async function checkCases(installationId, runId, cases) {
     }
 }
 
+const MAX_HOLES = 5
+
+/** Which jaw a scan is: the scan type when the lab set one, or the file name scanners give it (UpperJaw.ply, lower_jaw_….stl, …_u.ply). */
+function jawOf(f) {
+    const text = `${f.scanType ?? ''} ${f.name ?? ''}`.toLowerCase()
+    if (/design|restoration/.test(text)) return null
+    // Some scanners only end the name with _u or _l (shell_occlusion_u.ply).
+    if (/upper|maxill|[_-]u\.\w+$/.test(text)) return 'upper'
+    if (/lower|mandib|[_-]l\.\w+$/.test(text)) return 'lower'
+    return null
+}
+
 async function checkCase(installationId, c) {
-    const scans = (Array.isArray(c.files) ? c.files : []).filter(
-        (f) => f.source === 'scan' && MODEL_EXTENSIONS.includes(String(f.name).split('.').pop()?.toLowerCase()),
-    )
+    const scans = (Array.isArray(c.files) ? c.files : [])
+        .filter((f) => f.source === 'scan' && MODEL_EXTENSIONS.includes(String(f.name).split('.').pop()?.toLowerCase()))
+        .slice(0, 20)
     if (scans.length === 0) return { caseId: c.caseId, status: 'needs_review', message: 'No 3D scans on the case.' }
 
     const lines = [`Scan check for case ${c.caseNumber}`, `Checked ${new Date().toISOString()} by the 3D Viewer example app.`, '']
     const problems = []
-    for (const f of scans.slice(0, 20)) {
+    const jaws = {} // the biggest readable scan of each jaw, for the preview
+    let firstTwo = []
+    for (const f of scans) {
         const bytes = await download(f.url)
-        const triangles = triangleCount(f.name, bytes)
-        lines.push(`${f.name}${f.scanType ? ` (${f.scanType})` : ''}: ${(bytes.length / 1024 / 1024).toFixed(1)} MB${triangles == null ? '' : `, ${triangles.toLocaleString('en-US')} triangles`}`)
-        if (triangles === 0) problems.push(`${f.name} is empty`)
+        let mesh = null
+        try {
+            mesh = loadMesh(f.name, bytes)
+        } catch {
+            mesh = null
+        }
+        const label = `${f.name}${f.scanType ? ` (${f.scanType})` : ''}`
+        if (!mesh) {
+            lines.push(`${label}: ${(bytes.length / 1024 / 1024).toFixed(1)} MB, could not be read`)
+            problems.push(`${f.name} could not be read`)
+            continue
+        }
+        const m = measure(mesh)
+        const jaw = jawOf(f)
+        lines.push(
+            `${label}${jaw ? `, ${jaw} jaw` : ''}`,
+            `  ${(bytes.length / 1024 / 1024).toFixed(1)} MB, ${m.triangles.toLocaleString('en-US')} triangles, ${m.sizeMm.join(' x ')} mm`,
+            `  ${m.holes} hole${m.holes === 1 ? '' : 's'}, ${m.pieces} piece${m.pieces === 1 ? '' : 's'}${m.looseBits ? ` (${m.looseBits} loose bit${m.looseBits === 1 ? '' : 's'})` : ''}`,
+        )
+        if (m.triangles < 100) problems.push(`${f.name} is empty`)
+        else {
+            if (jaw && m.holes > MAX_HOLES) problems.push(`${m.holes} holes in the ${jaw} scan`)
+            if (jaw && (!jaws[jaw] || jaws[jaw].m.triangles < m.triangles)) jaws[jaw] = { mesh, m }
+            if (firstTwo.length < 2) firstTwo.push(mesh)
+        }
     }
-    // The jaw is in the scan type when the lab set one, and in the file name scanners give it (UpperJaw.ply, lower_jaw_….stl).
-    const types = scans.map((f) => `${f.scanType ?? ''} ${f.name ?? ''}`.toLowerCase())
-    for (const jaw of ['upper', 'lower']) if (!types.some((t) => t.includes(jaw))) problems.push(`no ${jaw} scan`)
-    lines.push('', problems.length ? `Needs a look: ${problems.join(', ')}.` : 'Looks complete: upper and lower scans, none empty.')
+    for (const jaw of ['upper', 'lower']) if (!jaws[jaw]) problems.push(`no ${jaw} scan`)
+    lines.push('', problems.length ? `Needs a look: ${problems.join(', ')}.` : 'Looks complete: upper and lower scans, few holes.')
 
-    // Files back into Pilot: the report goes on the case as an attachment.
+    // Files back into Pilot: a picture of the scans from above, and the report, go on the case as attachments.
+    const shown = jaws.upper || jaws.lower ? ['upper', 'lower'].filter((j) => jaws[j]).map((j) => jaws[j].mesh) : firstTwo
+    const attached = []
+    if (shown.length) {
+        await saveAttachment(installationId, c.caseId, 'Scan check.png', 'image/png', renderPng(shown))
+        attached.push('preview')
+    }
     await saveAttachment(installationId, c.caseId, 'Scan check.txt', 'text/plain', Buffer.from(lines.join('\n') + '\n'))
-    return problems.length
-        ? { caseId: c.caseId, status: 'needs_review', message: `${problems.join(', ')}. Report attached.`.replace(/^./, (x) => x.toUpperCase()) }
-        : { caseId: c.caseId, status: 'done', message: `${scans.length} scan${scans.length === 1 ? '' : 's'} checked. Report attached.` }
+    attached.push('report')
+    const added = `${attached.join(' and ').replace(/^./, (x) => x.toUpperCase())} attached.`
+    if (problems.length) return { caseId: c.caseId, status: 'needs_review', message: `${problems.join(', ')}. ${added}`.replace(/^./, (x) => x.toUpperCase()) }
+    const holes = (jaws.upper?.m.holes ?? 0) + (jaws.lower?.m.holes ?? 0)
+    return { caseId: c.caseId, status: 'done', message: `Upper and lower look complete (${holes} hole${holes === 1 ? '' : 's'}). ${added}` }
 }
 
 /** Downloads a file from a link Pilot sent. Only Pilot's own links: anything else in a request is not ours to fetch. */
@@ -317,16 +360,6 @@ async function download(url) {
     const bytes = Buffer.from(await res.arrayBuffer())
     if (bytes.length > MAX_MODEL_BYTES) throw new Error('file too large')
     return bytes
-}
-
-/** Triangles in an STL (binary or text), or null for other formats. */
-function triangleCount(name, bytes) {
-    if (!/\.stl$/i.test(name)) return null
-    if (bytes.length >= 84) {
-        const count = bytes.readUInt32LE(80)
-        if (84 + count * 50 === bytes.length) return count
-    }
-    return (bytes.toString('latin1').match(/facet normal/g) ?? []).length
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

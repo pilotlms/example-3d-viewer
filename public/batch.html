@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewer-session" content="{{session}}">
+<meta name="pilot-portal" content="{{portal}}">
+<title>Review scans</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="batch">
+<main id="cases"><p class="muted">Loading the cases…</p></main>
+<footer class="bar">
+  <span id="summary" role="status"></span>
+  <span class="grow"></span>
+  <button id="close">Close</button>
+  <button id="run" class="primary" disabled>Run</button>
+</footer>
+<script type="module" src="/static/batch.js"></script>
+</body>
+</html>

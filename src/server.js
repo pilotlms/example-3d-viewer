@@ -3,7 +3,9 @@
 //   /pilot/card     data for the card on the case page (card.load, signed)
 //   /pilot/action   the card's buttons (card.action, signed)
 //   /pilot/batch    the "Check scans" batch action on the Cases page (batch.run, signed): measures each case's scans
-//                   (scanCheck.js) and adds a picture of them and a report to the case
+//                   (scanCheck.js) and adds a picture of them and a note to the case
+//   /batch          the page of the "Review scans" batch action (opened with pilot_token): a form with a row per case,
+//                   then the same check with what people filled in
 //   /viewer         the page embedded in the card (opened with pilot_token), which opens the case's scans in 3D and
 //                   saves a reviewed copy back to the case
 //   /setup          the setup page shown on the installed app's page in Pilot
@@ -32,6 +34,8 @@ const OAUTH = {
 }
 const MODEL_EXTENSIONS = ['stl', 'ply', 'obj']
 const SESSION_LIFE_MS = 30 * 60_000
+// Filling in a form for 50 cases takes longer than looking at one scan.
+const BATCH_SESSION_LIFE_MS = 4 * 60 * 60_000
 const MAX_MODEL_BYTES = 150 * 1024 * 1024
 const MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024
 
@@ -109,11 +113,12 @@ function newSession(claims) {
         installationId: claims.installation_id,
         organizationId: claims.organization_id,
         caseId: claims.record?.id ?? null,
+        runId: claims.context === 'batch' ? (claims.run?.id ?? null) : null,
         portal: originOf(claims.portal),
         viewer: claims.viewer,
         userId: claims.sub ?? null,
         context: claims.context ?? 'card',
-        expiresAt: Date.now() + SESSION_LIFE_MS,
+        expiresAt: Date.now() + (claims.context === 'batch' ? BATCH_SESSION_LIFE_MS : SESSION_LIFE_MS),
     })
     return id
 }
@@ -129,6 +134,7 @@ function sessionOf(req) {
 setInterval(() => {
     const now = Date.now()
     for (const [id, s] of sessions) if (s.expiresAt < now) sessions.delete(id)
+    for (const [id, t] of tickets) if (t.expiresAt < now) tickets.delete(id)
     store.change((s) => {
         for (const [code, c] of Object.entries(s.codes)) if (c.expiresAt < now) delete s.codes[code]
     })
@@ -251,14 +257,14 @@ async function onCardAction(req, res) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The batch action: "Check scans" on many cases at once, from the Cases page.
-// Pilot sends the cases with 4-hour links to their scans and waits up to 10 seconds, so we answer at once and work in the
-// background: mark each case working, then measure its scans, add a picture of them and a note to the case, and say done or needs review.
+// The batch actions on the Cases page. "Check scans" runs in the background: Pilot sends which cases and waits up to 10
+// seconds, so we answer at once, then for each case: say it's working, look up its scans, measure them, add a picture of them
+// and a note to the case, and say done or needs review. "Review scans" does the same with what people filled in on our page.
 
 const MAX_BATCH_CASES = 50
 
 async function onBatch(req, res) {
-    const body = await signedJson(req, res, 4 * 1024 * 1024)
+    const body = await signedJson(req, res)
     if (!body) return
     if (body.type !== 'batch.run' || body.action !== 'check_scans') return json(res, 400, { error: 'This app has no such batch action.' })
     const cases = (Array.isArray(body.cases) ? body.cases : []).slice(0, MAX_BATCH_CASES)
@@ -270,8 +276,16 @@ async function onBatch(req, res) {
 /** Tells Pilot what happened to some of the run's cases. */
 const report = (installationId, runId, results) => api(installationId, 'POST', `/apps/batch-runs/${encodeURIComponent(runId)}/results`, { results })
 
+const reportWorking = (installationId, runId, cases) =>
+    report(installationId, runId, cases.map((c) => ({ caseId: c.caseId, status: 'working', message: 'Checking scans…' })))
+
 async function checkCases(installationId, runId, cases) {
-    await report(installationId, runId, cases.map((c) => ({ caseId: c.caseId, status: 'working', message: 'Checking scans…' })))
+    await reportWorking(installationId, runId, cases)
+    await checkEach(installationId, runId, cases)
+}
+
+/** One case at a time: each has scans of up to 150 MB. */
+async function checkEach(installationId, runId, cases) {
     for (const c of cases) {
         let result
         try {
@@ -286,11 +300,24 @@ async function checkCases(installationId, runId, cases) {
 
 const MAX_HOLES = 5
 
-async function checkCase(installationId, c) {
-    const scans = (Array.isArray(c.files) ? c.files : [])
-        .filter((f) => f.source === 'scan' && MODEL_EXTENSIONS.includes(String(f.name).split('.').pop()?.toLowerCase()))
-        .slice(0, 20)
-    if (scans.length === 0) return { caseId: c.caseId, status: 'needs_review', message: 'No 3D scans on the case.' }
+/** The case's 3D scans, newest first. */
+async function scansOf(installationId, caseId) {
+    const { files } = await modelFiles(installationId, caseId)
+    return files.filter((f) => f.source === 'scan')
+}
+
+/**
+ * Checks one case's scans. `choices` is what a person filled in for it on our page, if they did: which scan is the upper and
+ * which the lower, whether the scans look good, a note, and a day to follow up by.
+ */
+async function checkCase(installationId, { caseId, choices }) {
+    const c = { caseId }
+    const found = await scansOf(installationId, caseId)
+    const chosen = choices && { upper: choices.upper, lower: choices.lower }
+    const scans = chosen ? found.filter((f) => [chosen.upper, chosen.lower].includes(String(f.id))) : found.slice(0, 20)
+    const jawFor = (f) => (chosen ? (String(f.id) === chosen.upper ? 'upper' : 'lower') : jawOf(f))
+    const filledIn = choices && (choices.note || choices.followUp || choices.result !== 'auto')
+    if (scans.length === 0 && !filledIn) return { caseId: c.caseId, status: 'needs_review', message: found.length ? 'No scans were chosen.' : 'No 3D scans on the case.' }
 
     const lines = []
     const problems = []
@@ -304,7 +331,7 @@ async function checkCase(installationId, c) {
         } catch {
             mesh = null
         }
-        const jaw = jawOf(f)
+        const jaw = jawFor(f)
         const label = `**${noMarkdown(f.name)}**${jaw ? ` (${jaw})` : ''}`
         if (!mesh) {
             lines.push(`- ${label}: ${(bytes.length / 1024 / 1024).toFixed(1)} MB, could not be read`)
@@ -336,22 +363,33 @@ async function checkCase(installationId, c) {
     const pictureId = shown.length ? (await saveAttachment(installationId, c.caseId, 'Scan check.png', 'image/png', renderPng(shown))).id : null
     remember({ pictureId })
     if (before.pictureId) await api(installationId, 'DELETE', `/case-attachments/${encodeURIComponent(before.pictureId)}`).catch(() => {}) // the lab may have deleted it already
+    const good = choices?.result === 'done' || (choices?.result !== 'needs_review' && problems.length === 0)
+    const byPerson = choices && choices.result !== 'auto'
+    const said = byPerson && [
+        `**Scan review: ${good ? 'looks good' : 'needs a look'}.**${problems.length ? ` The check found: ${noMarkdown(problems.join(', '))}.` : ''}`,
+    ]
     const text = [
-        problems.length ? `**Scan check: needs a look.** ${noMarkdown(sentence(problems.join(', ')))}.` : `**Scan check: upper and lower look complete** (${holes} hole${holes === 1 ? '' : 's'}).`,
-        '',
-        ...lines,
+        ...(said || [checkLine(problems, holes)]),
+        ...(choices?.note ? ['', ...choices.note.split('\n').map(noMarkdown)] : []),
+        ...(choices?.followUp ? ['', `**Follow up by** ${longDay(choices.followUp)}`] : []),
+        ...(lines.length ? ['', ...lines] : []),
         '',
         `${pictureId ? 'The picture of the arches is **Scan check.png** in the attachments. ' : ''}The 3D Viewer app updates this note each time it checks the case.`,
-    ].join('\n')
-    const note = await saveNote(installationId, c.caseId, before.noteId, text, problems.length ? '#ffedd5' : '#dcfce7')
+    ]
+    const note = await saveNote(installationId, c.caseId, before.noteId, text.join('\n'), good ? '#dcfce7' : '#ffedd5')
     if (note.id) remember({ noteId: note.id })
 
     const done = [pictureId && 'picture attached', note.id && (note.updated ? 'note updated' : 'note added')].filter(Boolean)
     const tail = [done.length ? `${sentence(done.join(', '))}.` : '', note.problem ?? ''].filter(Boolean).join(' ')
+    if (byPerson) return { caseId: c.caseId, status: good ? 'done' : 'needs_review', message: `${good ? 'Looks good' : 'Needs a look'}, says the reviewer. ${tail}`.trim() }
     if (problems.length) return { caseId: c.caseId, status: 'needs_review', message: `${sentence(problems.join(', '))}. ${tail}`.trim() }
     return { caseId: c.caseId, status: 'done', message: `Upper and lower look complete (${holes} hole${holes === 1 ? '' : 's'}). ${tail}`.trim() }
 }
 
+const checkLine = (problems, holes) =>
+    problems.length ? `**Scan check: needs a look.** ${noMarkdown(sentence(problems.join(', ')))}.` : `**Scan check: upper and lower look complete** (${holes} hole${holes === 1 ? '' : 's'}).`
+/** A day such as 2027-01-05 in words. */
+const longDay = (day) => new Date(`${day}T00:00:00Z`).toLocaleDateString('en-US', { timeZone: 'UTC', month: 'long', day: 'numeric', year: 'numeric' })
 const sentence = (text) => text.replace(/^./, (x) => x.toUpperCase())
 /** File names go into the note as text, not Markdown. */
 const noMarkdown = (text) => String(text).replace(/[\\`*_[\]<>#|]/g, (x) => `\\${x}`)
@@ -389,22 +427,162 @@ async function download(url) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// The "Review scans" page and its calls. Its token says which run it is for; the run's cases come from Pilot, so the page
+// can only ever touch those.
+
+/** An active install we hadn't heard of (the server was down for app.installed): Pilot's signed token is proof enough. */
+function learnInstall(claims) {
+    if (store.get().installations[claims.installation_id]?.active) return
+    store.change((s) => {
+        s.installations[claims.installation_id] = { ...s.installations[claims.installation_id], active: true, organizationId: claims.organization_id, updatedAt: new Date().toISOString() }
+    })
+}
+
+function onBatchPage(req, res, url) {
+    const claims = verifyPageToken(url.searchParams.get('pilot_token'))
+    const portal = claims && originOf(claims.portal)
+    if (!claims || claims.context !== 'batch' || claims.run?.action !== 'review_scans' || !claims.run.id || !portal) {
+        return page(res, 401, 'Open it from Pilot', `<main class="note"><h1>Open this from the Cases page in Pilot</h1><p>Select cases, then pick Review scans under Actions.</p></main>`)
+    }
+    learnInstall(claims)
+    const csp = ["default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self' data:", "connect-src 'self'", "frame-src 'self'", "base-uri 'none'", "form-action 'none'", `frame-ancestors ${portal}`].join('; ')
+    const html = fs
+        .readFileSync(path.join(root, 'public/batch.html'), 'utf8')
+        .replace('{{session}}', escapeHtml(newSession(claims)))
+        .replace('{{portal}}', escapeHtml(portal))
+    send(res, 200, html, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp })
+}
+
+/** The session of the batch page, or an answer that says to open it again. */
+function batchSession(req, res) {
+    const session = sessionOf(req)
+    if (session?.runId) return session
+    json(res, 401, { message: 'This page was open too long. Close it and open it again in Pilot.' })
+    return null
+}
+
+const runOf = (session) => api(session.installationId, 'GET', `/apps/batch-runs/${encodeURIComponent(session.runId)}/cases`)
+
+/** The run's case with this id, or null: the page can't name another one. */
+const caseInRun = async (session, caseId) => (await runOf(session)).cases.find((c) => c.caseId === caseId) ?? null
+
+async function onBatchCases(req, res) {
+    const session = batchSession(req, res)
+    if (!session) return
+    const run = await runOf(session)
+    json(res, 200, { cases: run.cases.map((c) => ({ caseId: c.caseId, caseNumber: c.caseNumber, status: c.status, message: c.message ?? null })) })
+}
+
+async function onBatchCase(req, res, url) {
+    const session = batchSession(req, res)
+    if (!session) return
+    const c = await caseInRun(session, url.searchParams.get('id'))
+    if (!c) return json(res, 404, { message: "This case isn't in the run." })
+    const [details, scans] = await Promise.all([api(session.installationId, 'GET', `/cases/${encodeURIComponent(c.caseId)}`), scansOf(session.installationId, c.caseId)])
+    const newest = (jaw) => scans.find((f) => jawOf(f) === jaw)?.id ?? null
+    json(res, 200, {
+        patient: details?.patient ?? null,
+        due: details?.dueDate ?? null,
+        scans: scans.map((f) => ({ id: String(f.id), name: f.version ? `${f.name} · v${f.version}` : f.name })),
+        upper: newest('upper'),
+        lower: newest('lower'),
+    })
+}
+
+/** The case page's viewer for one of the run's cases, inside our page: an address that works once, for a minute. */
+const tickets = new Map()
+
+async function onBatchViewer(req, res) {
+    const session = batchSession(req, res)
+    if (!session) return
+    const body = await jsonBody(req)
+    const c = await caseInRun(session, body.caseId)
+    if (!c) return json(res, 404, { message: "This case isn't in the run." })
+    const ticket = crypto.randomBytes(24).toString('base64url')
+    tickets.set(ticket, {
+        expiresAt: Date.now() + 60_000,
+        portal: session.portal,
+        claims: { installation_id: session.installationId, organization_id: session.organizationId, record: { type: 'case', id: c.caseId }, portal: session.portal, viewer: session.viewer, sub: session.userId },
+    })
+    json(res, 200, { url: `/batch/viewer?ticket=${ticket}` })
+}
+
+function onTicketViewer(req, res, url) {
+    const key = url.searchParams.get('ticket') ?? ''
+    const ticket = tickets.get(key)
+    tickets.delete(key)
+    if (!ticket || ticket.expiresAt < Date.now()) return page(res, 401, 'Open it again', `<main class="note"><p>Click View in 3D again.</p></main>`, { frameAncestors: `'self' ${ticket?.portal ?? ''}`.trim() })
+    // It's in our page, which is in Pilot: both have to be allowed, and our page is the one it talks to.
+    sendViewer(res, newSession(ticket.claims), new URL(PUBLIC_URL).origin, `'self' ${ticket.portal}`)
+}
+
+const MAX_NOTE = 1000
+const checking = new Set() // run and case being worked on now: Run twice doesn't check a case twice at once
+
+/** Run: checks the ticked cases in the background with what people filled in. What they typed goes to Pilot only. */
+async function onBatchRun(req, res) {
+    const session = batchSession(req, res)
+    if (!session) return
+    const body = await jsonBody(req, 256 * 1024)
+    const inRun = new Set((await runOf(session)).cases.map((c) => c.caseId))
+    const cases = []
+    for (const item of (Array.isArray(body.cases) ? body.cases : []).slice(0, MAX_BATCH_CASES)) {
+        const caseId = String(item?.caseId ?? '')
+        const key = `${session.runId}:${caseId}`
+        if (!inRun.has(caseId) || checking.has(key)) continue
+        checking.add(key)
+        cases.push({ caseId, choices: readChoices(item) })
+    }
+    if (cases.length === 0) return json(res, 400, { message: 'Tick at least one case that isn\'t being worked on.' })
+    const free = () => cases.forEach((c) => checking.delete(`${session.runId}:${c.caseId}`))
+    try {
+        await reportWorking(session.installationId, session.runId, cases)
+    } catch (error) {
+        free()
+        throw error
+    }
+    json(res, 200, { started: cases.length })
+    checkEach(session.installationId, session.runId, cases).catch((e) => console.error('batch', e.message)).finally(free)
+}
+
+/** What a person filled in for a case, and nothing else. */
+function readChoices(item) {
+    const text = (value) => (typeof value === 'string' ? value : '')
+    const day = text(item.followUp)
+    return {
+        upper: text(item.upper),
+        lower: text(item.lower),
+        result: ['done', 'needs_review'].includes(item.result) ? item.result : 'auto',
+        note: text(item.note).trim().slice(0, MAX_NOTE),
+        followUp: /^\d{4}-\d{2}-\d{2}$/.test(day) && !Number.isNaN(Date.parse(day)) ? day : '',
+    }
+}
+
+async function jsonBody(req, limit = 4096) {
+    try {
+        return JSON.parse((await readBody(req, limit)).toString('utf8') || '{}') ?? {}
+    } catch (error) {
+        if (error instanceof PilotError) throw error
+        return {}
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // The viewer page and its calls
 
 function onViewer(req, res, url) {
     const claims = verifyPageToken(url.searchParams.get('pilot_token'))
-    if (!claims || claims.context === 'setup' || claims.record?.type !== 'case' || !claims.portal) {
+    if (!claims || claims.context || claims.record?.type !== 'case' || !claims.portal) {
         return page(res, 401, 'Open it from Pilot', `<main class="note"><h1>Open this from a case in Pilot</h1><p>This page only works inside Pilot's case page.</p></main>`)
     }
     const portal = originOf(claims.portal)
     if (!portal) return page(res, 400, 'Not available', `<main class="note"><p>This Pilot address can't show the viewer.</p></main>`)
-    if (!store.get().installations[claims.installation_id]?.active) {
-        // We missed app.installed (the server was down): Pilot's signed token is proof enough, so learn the install now.
-        store.change((s) => {
-            s.installations[claims.installation_id] = { ...s.installations[claims.installation_id], active: true, organizationId: claims.organization_id, updatedAt: new Date().toISOString() }
-        })
-    }
-    const session = newSession(claims)
+    learnInstall(claims)
+    sendViewer(res, newSession(claims), portal, portal)
+}
+
+/** The viewer for a session. `parent` is the page it's in and talks to; `ancestors` are all the pages around it. */
+function sendViewer(res, session, parent, ancestors) {
     const nonce = crypto.randomBytes(16).toString('base64')
     const fileOrigins = [originOf(config.api), 'https://storage.googleapis.com', ...(process.env.FILE_ORIGINS ?? '').split(',').map(originOf)].filter(Boolean)
     const csp = [
@@ -415,13 +593,13 @@ function onViewer(req, res, url) {
         `connect-src 'self' ${[...new Set(fileOrigins)].join(' ')}`,
         "base-uri 'none'",
         "form-action 'none'",
-        `frame-ancestors ${portal}`,
+        `frame-ancestors ${ancestors}`,
     ].join('; ')
     const html = fs
         .readFileSync(path.join(root, 'public/viewer.html'), 'utf8')
         .replaceAll('{{nonce}}', nonce)
         .replace('{{session}}', escapeHtml(session))
-        .replace('{{portal}}', escapeHtml(portal))
+        .replace('{{portal}}', escapeHtml(parent))
     send(res, 200, html, { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp })
 }
 
@@ -768,6 +946,12 @@ async function route(req, res) {
     if (m === 'POST' && p === '/pilot/card') return onCardLoad(req, res)
     if (m === 'POST' && p === '/pilot/action') return onCardAction(req, res)
     if (m === 'POST' && p === '/pilot/batch') return onBatch(req, res)
+    if (m === 'GET' && p === '/batch') return onBatchPage(req, res, url)
+    if (m === 'GET' && p === '/batch/viewer') return onTicketViewer(req, res, url)
+    if (m === 'GET' && p === '/api/batch') return onBatchCases(req, res)
+    if (m === 'GET' && p === '/api/batch/case') return onBatchCase(req, res, url)
+    if (m === 'POST' && p === '/api/batch/viewer') return onBatchViewer(req, res)
+    if (m === 'POST' && p === '/api/batch/run') return onBatchRun(req, res)
     if (m === 'GET' && p === '/viewer') return onViewer(req, res, url)
     if (m === 'GET' && p === '/setup') return onSetupPage(req, res, url)
     if (m === 'GET' && p === '/api/files') return onFiles(req, res)

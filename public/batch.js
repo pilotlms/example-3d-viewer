@@ -1,5 +1,5 @@
 // The page of the "Review scans" batch action, which Pilot opens for the cases someone selected. One row per case: choose its
-// scans, look at them in 3D, say how they look, type a note and pick a date. Then Run works on every case that is ticked, and
+// scans or upload one, look at them in 3D, say how they look, type a note and pick a date. Then Run works on every case that is ticked, and
 // each row shows how it went. It only talks to its own server, with the session the server gave this page.
 const session = document.querySelector('meta[name="viewer-session"]').content
 const portal = document.querySelector('meta[name="pilot-portal"]').content
@@ -37,7 +37,7 @@ let running = false
 
 /** One case. Its choices stay in the page until Run sends them. */
 function addRow(c) {
-    const row = { id: c.caseId, number: c.caseNumber, status: c.status, dirty: false, ready: false }
+    const row = { id: c.caseId, number: c.caseNumber, status: c.status, dirty: false, ready: false, uploading: false }
     row.include = el('input', { type: 'checkbox', checked: ['waiting', 'failed'].includes(c.status), 'aria-label': `Run on case ${c.caseNumber}` })
     row.badge = el('span', { className: 'badge' })
     row.about = el('span', { className: 'muted' })
@@ -49,6 +49,9 @@ function addRow(c) {
     row.note = el('textarea', { rows: 2, maxLength: 1000, placeholder: 'Anything the team should know' })
     row.look = el('button', { type: 'button', textContent: 'View in 3D' })
     row.viewer = el('div', { className: 'look', hidden: true })
+    row.file = el('input', { type: 'file', accept: '.stl,.ply,.obj', hidden: true })
+    row.upload = el('button', { type: 'button', textContent: 'Upload a scan', disabled: true })
+    row.uploadNote = el('p', { className: 'message', hidden: true, role: 'status' })
     const field = (label, control, wide) => el('label', wide ? { className: 'wide' } : {}, label, control)
     row.form = el(
         'fieldset',
@@ -62,11 +65,14 @@ function addRow(c) {
     row.node = el(
         'section',
         { className: 'case', 'aria-label': `Case ${c.caseNumber}` },
-        el('header', {}, el('label', { className: 'pick' }, row.include, el('strong', { textContent: c.caseNumber })), row.about, el('span', { className: 'grow' }), row.badge, row.look),
+        el('header', {}, el('label', { className: 'pick' }, row.include, el('strong', { textContent: c.caseNumber })), row.about, el('span', { className: 'grow' }), row.badge, row.upload, row.look, row.file),
         row.message,
+        row.uploadNote,
         row.form,
         row.viewer,
     )
+    // One scan can't be both jaws: choosing it for one takes it off the other.
+    for (const [jaw, other] of [[row.upper, row.lower], [row.lower, row.upper]]) jaw.addEventListener('input', () => jaw.value === other.value && (other.value = ''))
     for (const control of [row.upper, row.lower, row.result, row.followUp, row.note])
         control.addEventListener('input', () => {
             row.dirty = true
@@ -75,6 +81,12 @@ function addRow(c) {
         })
     row.include.addEventListener('change', changed)
     row.look.addEventListener('click', () => look(row))
+    row.upload.addEventListener('click', () => row.file.click())
+    row.file.addEventListener('change', () => {
+        const [file] = row.file.files
+        row.file.value = '' // so the same file can be chosen again
+        if (file) upload(row, file)
+    })
     rows.set(row.id, row)
     show(row, c)
     return row
@@ -88,6 +100,7 @@ function show(row, c) {
     row.message.textContent = c.message ?? ''
     row.message.hidden = !c.message
     row.form.disabled = !row.ready || c.status === 'working'
+    row.upload.disabled = row.form.disabled || row.uploading
 }
 
 /** Who the case is for and its scans, with the newest upper and lower chosen. */
@@ -95,15 +108,10 @@ async function fill(row) {
     try {
         const details = await call(`/api/batch/case?id=${encodeURIComponent(row.id)}`)
         row.about.textContent = [details.patient, details.due ? `Due ${day(details.due)}` : null].filter(Boolean).join(' · ')
-        for (const jaw of ['upper', 'lower']) {
-            const select = row[jaw]
-            select.replaceChildren(new Option(details.scans.length ? 'None' : 'No scans on the case', ''), ...details.scans.map((s) => new Option(s.name, s.id)))
-            select.value = details[jaw] ?? ''
-        }
-        row.look.disabled = details.scans.length === 0
+        choices(row, details.scans, details.upper, details.lower)
         if (details.scans.length === 0) row.include.checked = row.dirty // nothing to check, unless someone types something
         row.ready = true
-        row.form.disabled = row.status === 'working'
+        row.form.disabled = row.upload.disabled = row.status === 'working'
     } catch (error) {
         row.about.textContent = error.message
         row.include.checked = false
@@ -111,6 +119,57 @@ async function fill(row) {
         row.look.disabled = true
     }
     changed()
+}
+
+/** The case's scans to choose from, and the two that are chosen. */
+function choices(row, scans, upper, lower) {
+    for (const [select, value] of [[row.upper, upper], [row.lower, lower]]) {
+        select.replaceChildren(new Option(scans.length ? 'None' : 'No scans on the case', ''), ...scans.map((s) => new Option(s.name, s.id)))
+        select.value = value ?? ''
+    }
+    row.look.disabled = scans.length === 0
+}
+
+/**
+ * Adds a scan from this computer to the case, and chooses it. The file goes straight to Pilot's storage, to an address our
+ * server asks for; then our server tells Pilot it's there. It's on the case from then on, whether or not the case is run.
+ */
+async function upload(row, file) {
+    const say = (text) => {
+        row.uploadNote.textContent = text
+        row.uploadNote.hidden = !text
+    }
+    row.uploading = true
+    row.upload.disabled = true
+    say(`Uploading ${file.name}…`)
+    changed()
+    try {
+        const to = await call('/api/batch/upload', { caseId: row.id, name: file.name, size: file.size })
+        const sent = await fetch(to.url, { method: 'PUT', headers: { 'content-type': to.contentType }, body: file }).catch(() => null)
+        if (!sent?.ok) throw new Error("The file didn't upload. Check your connection and try again.")
+        const { scans, added } = await call('/api/batch/uploaded', { id: to.id, colors: await hasColors(file) })
+        // Its name says which jaw it is, or else it fills the one that has no scan yet.
+        const jaw = added && (added.jaw ?? (!row.upper.value ? 'upper' : !row.lower.value ? 'lower' : null))
+        choices(row, scans, jaw === 'upper' ? added.id : row.upper.value, jaw === 'lower' ? added.id : row.lower.value)
+        say(`${file.name} is on the case${jaw ? `, chosen as the ${jaw} scan` : ''}.${added && !jaw ? ' Choose it as the upper or lower scan to check it.' : ''}`)
+        row.include.checked = true
+        if (!row.viewer.hidden) {
+            await look(row) // close it and open it again, so that it has the new scan
+            await look(row)
+        }
+    } catch (error) {
+        say(error.message)
+    } finally {
+        row.uploading = false
+        row.upload.disabled = row.form.disabled
+        changed()
+    }
+}
+
+/** Whether a PLY is colored per vertex, from its header: Pilot's own viewer asks. */
+async function hasColors(file) {
+    if (!/\.ply$/i.test(file.name)) return false
+    return /^property\s+\w+\s+(red|diffuse_red)\b/m.test((await file.slice(0, 8192).text()).split('end_header')[0])
 }
 
 /** A day as the person writes it; the day itself, not a moment in their time zone. */
@@ -138,7 +197,7 @@ async function look(row) {
     }
 }
 
-const ticked = () => [...rows.values()].filter((r) => r.include.checked && r.ready && r.status !== 'working')
+const ticked = () => [...rows.values()].filter((r) => r.include.checked && r.ready && !r.uploading && r.status !== 'working')
 
 function changed() {
     const all = [...rows.values()]
@@ -148,7 +207,7 @@ function changed() {
     $('run').disabled = running || chosen === 0
     $('run').textContent = chosen ? `Run on ${plural(chosen, 'case')}` : 'Run'
     $('summary').textContent = working ? `Working on ${plural(working, 'case')}…` : `${done} of ${plural(all.length, 'case')} finished`
-    tellPilot({ type: 'pilot.unsaved', unsaved: all.some((r) => r.dirty) })
+    tellPilot({ type: 'pilot.unsaved', unsaved: all.some((r) => r.dirty || r.uploading) })
 }
 
 async function run() {
@@ -162,6 +221,7 @@ async function run() {
         for (const r of chosen) {
             r.dirty = false
             r.include.checked = false
+            r.uploadNote.hidden = true
             show(r, { status: 'working', message: 'Checking scans…' })
         }
         running = false
@@ -201,10 +261,11 @@ async function follow() {
 $('run').addEventListener('click', run)
 $('close').addEventListener('click', () => {
     const waiting = [...rows.values()].filter((r) => r.dirty).length
-    if ($('close').dataset.sure || !waiting) return tellPilot({ type: 'pilot.close' })
+    const uploading = [...rows.values()].some((r) => r.uploading)
+    if ($('close').dataset.sure || (!waiting && !uploading)) return tellPilot({ type: 'pilot.close' })
     $('close').dataset.sure = 'yes'
     $('close').textContent = 'Close anyway'
-    $('summary').textContent = `${plural(waiting, 'case')} filled in but not run.`
+    $('summary').textContent = uploading ? 'A scan is still uploading.' : `${plural(waiting, 'case')} filled in but not run.`
 })
 
 try {

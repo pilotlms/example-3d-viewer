@@ -135,6 +135,7 @@ setInterval(() => {
     const now = Date.now()
     for (const [id, s] of sessions) if (s.expiresAt < now) sessions.delete(id)
     for (const [id, t] of tickets) if (t.expiresAt < now) tickets.delete(id)
+    for (const [id, u] of uploads) if (u.expiresAt < now) uploads.delete(id)
     store.change((s) => {
         for (const [code, c] of Object.entries(s.codes)) if (c.expiresAt < now) delete s.codes[code]
     })
@@ -445,7 +446,8 @@ function onBatchPage(req, res, url) {
         return page(res, 401, 'Open it from Pilot', `<main class="note"><h1>Open this from the Cases page in Pilot</h1><p>Select cases, then pick Review scans under Actions.</p></main>`)
     }
     learnInstall(claims)
-    const csp = ["default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self' data:", "connect-src 'self'", "frame-src 'self'", "base-uri 'none'", "form-action 'none'", `frame-ancestors ${portal}`].join('; ')
+    // The page sends a scan someone uploads straight to Pilot's storage (onBatchUpload).
+    const csp = ["default-src 'none'", "script-src 'self'", "style-src 'self'", "img-src 'self' data:", `connect-src 'self' ${fileOrigins().join(' ')}`, "frame-src 'self'", "base-uri 'none'", "form-action 'none'", `frame-ancestors ${portal}`].join('; ')
     const html = fs
         .readFileSync(path.join(root, 'public/batch.html'), 'utf8')
         .replace('{{session}}', escapeHtml(newSession(claims)))
@@ -480,13 +482,58 @@ async function onBatchCase(req, res, url) {
     if (!c) return json(res, 404, { message: "This case isn't in the run." })
     const [details, scans] = await Promise.all([api(session.installationId, 'GET', `/cases/${encodeURIComponent(c.caseId)}`), scansOf(session.installationId, c.caseId)])
     const newest = (jaw) => scans.find((f) => jawOf(f) === jaw)?.id ?? null
-    json(res, 200, {
-        patient: details?.patient ?? null,
-        due: details?.dueDate ?? null,
-        scans: scans.map((f) => ({ id: String(f.id), name: f.version ? `${f.name} · v${f.version}` : f.name })),
-        upper: newest('upper'),
-        lower: newest('lower'),
-    })
+    json(res, 200, { patient: details?.patient ?? null, due: details?.dueDate ?? null, scans: scans.map(scanChoice), upper: newest('upper'), lower: newest('lower') })
+}
+
+const scanChoice = (f) => ({ id: String(f.id), name: f.version ? `${f.name} · v${f.version}` : f.name })
+
+/** Scans being uploaded from the page: what Pilot needs to hear when one is in. The page only gets its id and the address. */
+const uploads = new Map()
+
+/**
+ * "Upload a scan", step 1: asks Pilot for a one-time address for the file. The page sends the file there itself, so a big
+ * scan doesn't pass through this server (hosts such as Cloud Run refuse requests over 32 MB).
+ */
+async function onBatchUpload(req, res) {
+    const session = batchSession(req, res)
+    if (!session) return
+    const body = await jsonBody(req)
+    const c = await caseInRun(session, body.caseId)
+    if (!c) return json(res, 404, { message: "This case isn't in the run." })
+    const fileName = cleanName(body.name, 'scan')
+    const size = Number(body.size)
+    if (!MODEL_EXTENSIONS.includes(fileName.split('.').pop().toLowerCase())) return json(res, 400, { message: 'Choose an STL, PLY or OBJ file.' })
+    if (!Number.isInteger(size) || size <= 0) return json(res, 400, { message: 'That file is empty.' })
+    if (size > MAX_MODEL_BYTES) return json(res, 400, { message: `That file is over ${MAX_MODEL_BYTES / 1024 / 1024} MB.` })
+    let start
+    try {
+        start = await api(session.installationId, 'POST', `/cases/${encodeURIComponent(c.caseId)}/case-scans/initiate-upload`, { files: [{ fileName, contentType: UPLOAD_TYPE, size }] })
+    } catch (error) {
+        if (error.status === 403) return json(res, 403, { message: "Approve the app's access to change case files to upload scans." })
+        throw error
+    }
+    const id = crypto.randomBytes(24).toString('base64url')
+    uploads.set(id, { expiresAt: Date.now() + 60 * 60_000, runId: session.runId, installationId: session.installationId, caseId: c.caseId, fileName, folderPath: start.folderPath, cloudPath: start.files[0].cloudPath })
+    json(res, 200, { id, url: start.files[0].uploadUrl, contentType: UPLOAD_TYPE })
+}
+
+const UPLOAD_TYPE = 'application/octet-stream'
+
+/** Step 2, once the file is in storage: Pilot adds it to the case as a new scan version. */
+async function onBatchUploaded(req, res) {
+    const session = batchSession(req, res)
+    if (!session) return
+    const body = await jsonBody(req)
+    const upload = uploads.get(body.id)
+    if (!upload || upload.runId !== session.runId || upload.installationId !== session.installationId) return json(res, 404, { message: 'Upload the scan again.' })
+    uploads.delete(body.id) // once: a second call would add the scan twice
+    const { installationId, caseId, fileName, folderPath, cloudPath } = upload
+    const before = new Set((await scansOf(installationId, caseId)).map((f) => String(f.id)))
+    await api(installationId, 'POST', `/cases/${encodeURIComponent(caseId)}/case-scans/complete-upload`, { folderPath, files: [{ fileName, cloudPath, plyHasVertexColors: body.colors === true }] })
+    cardCache.delete(`${installationId}:${caseId}`)
+    const scans = await scansOf(installationId, caseId)
+    const added = scans.find((f) => !before.has(String(f.id)) && f.name === fileName)
+    json(res, 200, { scans: scans.map(scanChoice), added: added ? { id: String(added.id), jaw: jawOf(added) } : null })
 }
 
 /** The case page's viewer for one of the run's cases, inside our page: an address that works once, for a minute. */
@@ -581,16 +628,18 @@ function onViewer(req, res, url) {
     sendViewer(res, newSession(claims), portal, portal)
 }
 
+/** Where Pilot keeps the case's files: our pages read them from there, and upload to it. */
+const fileOrigins = () => [...new Set([originOf(config.api), 'https://storage.googleapis.com', ...(process.env.FILE_ORIGINS ?? '').split(',').map(originOf)].filter(Boolean))]
+
 /** The viewer for a session. `parent` is the page it's in and talks to; `ancestors` are all the pages around it. */
 function sendViewer(res, session, parent, ancestors) {
     const nonce = crypto.randomBytes(16).toString('base64')
-    const fileOrigins = [originOf(config.api), 'https://storage.googleapis.com', ...(process.env.FILE_ORIGINS ?? '').split(',').map(originOf)].filter(Boolean)
     const csp = [
         "default-src 'none'",
         `script-src 'self' 'nonce-${nonce}'`,
         "style-src 'self'",
         "img-src 'self' data: blob:",
-        `connect-src 'self' ${[...new Set(fileOrigins)].join(' ')}`,
+        `connect-src 'self' ${fileOrigins().join(' ')}`,
         "base-uri 'none'",
         "form-action 'none'",
         `frame-ancestors ${ancestors}`,
@@ -951,6 +1000,8 @@ async function route(req, res) {
     if (m === 'GET' && p === '/api/batch') return onBatchCases(req, res)
     if (m === 'GET' && p === '/api/batch/case') return onBatchCase(req, res, url)
     if (m === 'POST' && p === '/api/batch/viewer') return onBatchViewer(req, res)
+    if (m === 'POST' && p === '/api/batch/upload') return onBatchUpload(req, res)
+    if (m === 'POST' && p === '/api/batch/uploaded') return onBatchUploaded(req, res)
     if (m === 'POST' && p === '/api/batch/run') return onBatchRun(req, res)
     if (m === 'GET' && p === '/viewer') return onViewer(req, res, url)
     if (m === 'GET' && p === '/setup') return onSetupPage(req, res, url)

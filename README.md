@@ -14,6 +14,7 @@ What it does in a lab that installs it:
   "Where files go" setting says), and **Save picture** adds a picture of the view as an attachment. The case page refreshes.
 - **Data from its server** on the card: how many 3D files the case has and when a copy was last saved.
 - **A batch action that runs in the background**: on the Cases page, select cases, then **Actions** > **Check scans**. Pilot tells the app which cases. The app looks up each case's scans, downloads and reads them (`public/meshCheck.js`: size, triangles, holes, loose pieces; the viewer's **Holes** button runs the same code), draws the upper and lower arches from above, adds the picture ("Scan check.png") to the case's attachments and what it found as a note on the case, and reports each case as done or needs review (a missing jaw, an empty scan or more than 5 holes), which the lab sees in Pilot. It remembers the ids of its picture and note, so checking a case again replaces them instead of adding more.
+- **A case field the app fills in**: both batch actions set **Scan check** (Good or Needs review) on each case. Pilot adds the field to a lab's cases when the lab installs the app, so the lab can show it as a column on the Cases page and save a view of the cases that need review. See `reportWithField` in `src/server.js`.
 - **A batch action with its own page**: **Actions** > **Review scans** opens a form in Pilot with a row per case. Choose the upper and lower scan or upload them from your computer (files picked together are added to the case as one new scan version), look at them in 3D, say how they look, type a note and pick a follow-up date, then **Run** does the same check on every ticked case and adds what was filled in to the case's note. Copy this one to ask people for anything before your app works on many cases (`public/batch.js`).
 - **Buttons** that call its server: "Choose files to open" opens Pilot's file picker, and the viewer switches to those files (it asks its own server every few seconds, because Pilot doesn't reload an open page).
 - **A setup page** shown on the installed app's page in Pilot (the marker color), which tells Pilot setup is done.
@@ -52,7 +53,7 @@ Pilot only calls https addresses it can reach, so run it on a public https addre
 3. `npm run dev`. In the app's builder, set the webhook address (`/pilot/webhook`), the setup page (`/setup`), the card
    (embed `/viewer`, data from your server `/pilot/card`, buttons calling `/pilot/action`), two batch
    actions, "Check scans" (in the background, `/pilot/batch`) and "Review scans" (on your own page, `/batch`; the names
-   give them the keys the code looks for), and the scopes `cases:read`, `cases:write` (the batch actions' note), `case_files:read` and `case_files:write`, then install it in your lab.
+   give them the keys the code looks for), a case field "Scan check" (a dropdown with the choices Good and Needs review), and the scopes `cases:read`, `cases:write` (the batch actions' note), `case_files:read` and `case_files:write`, then install it in your lab.
 4. `npm test` runs the signature and token checks.
 
 ## Deploy

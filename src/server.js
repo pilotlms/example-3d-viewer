@@ -295,6 +295,23 @@ async function checkEach(installationId, runId, cases) {
             console.error('batch case', error.message)
             result = { caseId: c.caseId, status: 'failed', message: 'Could not check the scans. Run it again.' }
         }
+        await reportWithField(installationId, runId, result)
+    }
+}
+
+/**
+ * Reports a case, and fills in the app's "Scan check" field on it, so the lab can show it as a column and filter its cases
+ * by it. The field is defined on Case fields in the app's builder; without it Pilot refuses the whole report, so it's sent
+ * again with the result alone. A lab that archived the field, or hasn't added it yet, is no error: Pilot skips it.
+ */
+async function reportWithField(installationId, runId, result) {
+    const value = { done: 'Good', needs_review: 'Needs review' }[result.status]
+    if (!value) return report(installationId, runId, [result])
+    try {
+        await report(installationId, runId, [{ ...result, fields: { scan_check: value } }])
+    } catch (error) {
+        if (error.status !== 400) throw error
+        console.error('case field', error.message)
         await report(installationId, runId, [result])
     }
 }

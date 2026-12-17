@@ -127,10 +127,12 @@ export async function api(installationId, method, path, body, { timeout = 15_000
 
 /**
  * Sends one of the app's own events (defined under Events in the app's builder), and tries again once. The idempotency
- * key stays the same for both tries, so Pilot records the event once even when only its first answer got lost.
+ * key stays the same for both tries, so Pilot records the event once even when only its first answer got lost. Pass your
+ * own key when the event can only happen once (a task's margin is approved once): Pilot then answers `duplicate` to a
+ * second one for 30 days. `subject.type` is `case`, `production_task` or `customer`, as the event is about.
  */
-export async function sendEvent(installationId, event, subject, properties = {}) {
-    const body = { event, subject, properties, occurredAt: new Date().toISOString(), idempotencyKey: crypto.randomUUID() }
+export async function sendEvent(installationId, event, subject, properties = {}, { idempotencyKey = crypto.randomUUID() } = {}) {
+    const body = { event, subject, properties, occurredAt: new Date().toISOString(), idempotencyKey }
     try {
         return await api(installationId, 'POST', '/apps/events', body)
     } catch (error) {

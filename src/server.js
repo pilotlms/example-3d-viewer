@@ -9,9 +9,11 @@
 //   /batch          the page of the "Review scans" batch action (opened with pilot_token): a form with a row per case,
 //                   then the same check with what people filled in
 //   /viewer         the page embedded in the card (opened with pilot_token), which opens the case's scans in 3D and
-//                   saves a reviewed copy back to the case, and sends Pilot the app's "Scan reviewed" event
+//                   saves a reviewed copy back to the case, and sends Pilot the app's "Scan reviewed" event; on a case
+//                   with a design task, "Approve margin" sends "Margin approved", an event about that production task
 //   /setup          the setup page shown on the installed app's page in Pilot
 //   /oauth/*        a tiny "Demo Viewer account" sign-in, so Pilot's Connect your account can be shown too
+// A check (batch or workflow step) that finds a problem also sends "Scan problem", an event about the case's customer.
 // Everything Pilot-facing is in pilot.js; how to set it up is in README.md.
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -21,6 +23,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { api, config, forgetToken, PilotError, putBytes, sendEvent, verifyPageToken, verifySignature } from './pilot.js'
 import { jawOf } from '../public/meshCheck.js'
+import { customerIdOf, designTaskOf, problemText } from './records.js'
 import { loadMesh, measure, renderPng } from './scanCheck.js'
 import { recordEvent, store } from './store.js'
 
@@ -372,6 +375,7 @@ async function checkCase(installationId, { caseId, choices }, maxHoles = MAX_HOL
 
     const lines = []
     const problems = []
+    const unnamed = [] // the same problems without file names, for the Scan problem event
     const jaws = {} // the biggest readable scan of each jaw, for the preview
     let firstTwo = []
     for (const f of scans) {
@@ -387,6 +391,7 @@ async function checkCase(installationId, { caseId, choices }, maxHoles = MAX_HOL
         if (!mesh) {
             lines.push(`- ${label}: ${(bytes.length / 1024 / 1024).toFixed(1)} MB, could not be read`)
             problems.push(`the file ${f.name} could not be read`)
+            unnamed.push('a file could not be read')
             continue
         }
         const m = measure(mesh)
@@ -395,14 +400,23 @@ async function checkCase(installationId, { caseId, choices }, maxHoles = MAX_HOL
             `- ${label}: ${plural(m.triangles, 'triangle')}, ${m.sizeMm.join(' x ')} mm, ${plural(m.holes, 'hole')}, ${plural(m.pieces, 'piece')}` +
                 (m.looseBits ? ` (${plural(m.looseBits, 'loose bit')})` : ''),
         )
-        if (m.triangles < 100) problems.push(`the file ${f.name} is empty`)
-        else {
-            if (jaw && m.holes > maxHoles) problems.push(`${m.holes} holes in the ${jaw} scan`)
+        if (m.triangles < 100) {
+            problems.push(`the file ${f.name} is empty`)
+            unnamed.push('an empty file')
+        } else {
+            if (jaw && m.holes > maxHoles) {
+                problems.push(`${m.holes} holes in the ${jaw} scan`)
+                unnamed.push(`${m.holes} holes in the ${jaw} scan`)
+            }
             if (jaw && (!jaws[jaw] || jaws[jaw].m.triangles < m.triangles)) jaws[jaw] = { mesh, m }
             if (firstTwo.length < 2) firstTwo.push(mesh)
         }
     }
-    for (const jaw of ['upper', 'lower']) if (!jaws[jaw]) problems.push(`no ${jaw} scan`)
+    for (const jaw of ['upper', 'lower'])
+        if (!jaws[jaw]) {
+            problems.push(`no ${jaw} scan`)
+            unnamed.push(`no ${jaw} scan`)
+        }
     const holes = (jaws.upper?.m.holes ?? 0) + (jaws.lower?.m.holes ?? 0)
 
     // Back into Pilot: a picture of the scans from above as an attachment, and what the check found as a note. The app
@@ -432,9 +446,27 @@ async function checkCase(installationId, { caseId, choices }, maxHoles = MAX_HOL
 
     const done = [pictureId && 'picture attached', note.id && (note.updated ? 'note updated' : 'note added')].filter(Boolean)
     const tail = [done.length ? `${sentence(done.join(', '))}.` : '', note.problem ?? ''].filter(Boolean).join(' ')
+    // Tell Pilot about the customer whose scans need a look, so the lab can count it per customer (section 14 of the docs).
+    if ((byPerson ? !good : problems.length > 0) && unnamed.length) {
+        sendScanProblem(installationId, c.caseId, unnamed).catch((e) => console.error('scan problem event', e.message))
+    }
     if (byPerson) return { caseId: c.caseId, status: good ? 'done' : 'needs_review', message: `${good ? 'Looks good' : 'Needs a look'}, says the reviewer. ${tail}`.trim() }
     if (problems.length) return { caseId: c.caseId, status: 'needs_review', message: `${sentence(problems.join(', '))}. ${tail}`.trim() }
     return { caseId: c.caseId, status: 'done', message: `Upper and lower look complete (${holes} hole${holes === 1 ? '' : 's'}). ${tail}`.trim() }
+}
+
+/**
+ * The app's "Scan problem" event, about the case's customer: a lab counts it per customer in insights, makes a cohort of the
+ * customers whose scans often need a look, or starts a workflow that asks someone to call them. The same problems on the
+ * same case count once, however often the case is checked.
+ */
+async function sendScanProblem(installationId, caseId, unnamed) {
+    const found = await api(installationId, 'GET', `/cases/${encodeURIComponent(caseId)}`)
+    const customerId = customerIdOf(found)
+    if (!customerId) return
+    const problem = problemText(unnamed)
+    const idempotencyKey = `scan-problem:${caseId}:${crypto.createHash('sha256').update(problem).digest('hex').slice(0, 16)}`
+    await sendEvent(installationId, 'scan_problem', { type: 'customer', id: customerId }, { problem, ...(found.caseNumber ? { caseNumber: String(found.caseNumber) } : {}) }, { idempotencyKey })
 }
 
 const checkLine = (problems, holes) =>
@@ -827,6 +859,45 @@ async function onSnapshot(req, res) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Margin approved: an event about a production task. When the case has an open design task, the viewer shows "Approve
+// margin"; the app tells Pilot the margin of that task was approved, and a lab's workflow can finish the task on it.
+
+/** The case's open design task, read again with the app's own token: the page only ever gets its id and name. */
+async function designTaskFor(session) {
+    return designTaskOf(await api(session.installationId, 'GET', `/cases/${encodeURIComponent(session.caseId)}/production-tasks`))
+}
+
+async function onDesignTask(req, res) {
+    const session = sessionOf(req)
+    if (!session?.caseId) return json(res, 401, { message: 'Open the viewer again from the case.' })
+    if (session.viewer !== 'lab') return json(res, 200, { task: null })
+    json(res, 200, { task: await designTaskFor(session) })
+}
+
+async function onMarginApproved(req, res) {
+    const session = sessionOf(req)
+    if (!session?.caseId || session.viewer !== 'lab') return json(res, 401, { message: 'Open the viewer again from the case.' })
+    const body = await jsonBody(req)
+    const task = await designTaskFor(session)
+    // Only the case's own open design task: an id from the page is never trusted on its own.
+    if (!task || task.id !== String(body.taskId ?? '')) return json(res, 409, { message: 'The case has no open design task now. Reload the viewer.' })
+    const marks = Number.isInteger(body.marks) && body.marks >= 0 ? body.marks : 0
+    try {
+        // One key per task: approving the same task twice records it once, and Pilot answers "duplicate".
+        const answer = await sendEvent(session.installationId, 'margin_approved', { type: 'production_task', id: task.id }, { marks }, { idempotencyKey: `margin-approved:${task.id}` })
+        const message = {
+            duplicate: `The margin of ${task.name} was already approved.`,
+            off: 'Your lab switched the Margin approved event off, so Pilot did not record it.',
+        }[answer?.status] ?? `Margin approved on ${task.name}. Your lab's workflows can take it from here.`
+        json(res, 200, { status: answer?.status ?? 'recorded', message })
+    } catch (error) {
+        if (!(error instanceof PilotError) || error.status >= 500) throw error
+        console.error('margin approved', error.message)
+        json(res, 400, { message: 'Pilot did not take it. Ask whoever manages apps in your lab to approve the app\'s new access on its page in Settings > Apps.' })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // Setup page: one choice (the marker color), then tells Pilot setup is done.
 
 function onSetupPage(req, res, url) {
@@ -1076,6 +1147,8 @@ async function route(req, res) {
     if (m === 'GET' && p === '/api/settings') return onViewerSettings(req, res)
     if (m === 'POST' && p === '/api/save') return onSave(req, res, url)
     if (m === 'POST' && p === '/api/snapshot') return onSnapshot(req, res)
+    if (m === 'GET' && p === '/api/design-task') return onDesignTask(req, res)
+    if (m === 'POST' && p === '/api/margin-approved') return onMarginApproved(req, res)
     if (m === 'POST' && p === '/api/setup') return onSetupSave(req, res)
     if (m === 'GET' && p === '/oauth/authorize') return onAuthorizePage(req, res, url)
     if (m === 'POST' && p === '/oauth/authorize') return onAuthorizeDecision(req, res)

@@ -3,7 +3,8 @@
 A small, complete app for [Pilot LMS](https://pilotlms.com), the lab management system for dental labs. Any lab can install
 it from Pilot's app store and see it on its cases, and developers can read this code to see how a Pilot app works: app
 tokens and scopes, signed events, a card on the case page with an embedded page, reading the case's files and saving files
-back, a setup page, and the Connect sign-in. Start your own app by copying it.
+back, a setup page, and the Connect sign-in, plus fields, events, workflow steps and a ready-made workflow. Start your own
+app by copying it.
 
 What it does in a lab that installs it:
 
@@ -17,7 +18,11 @@ What it does in a lab that installs it:
 - **A field the app fills in**: the batch actions and the workflow step set **Scan check** (Good or Needs review) on each case. Pilot adds the field to a lab's cases when the lab installs the app, so the lab can show it as a column on the Cases page and save a view of the cases that need review. See `reportWithField` in `src/server.js`.
 - **A batch action with its own page**: **Actions** > **Review scans** opens a form in Pilot with a row per case. Choose the upper and lower scan or upload them from your computer (files picked together are added to the case as one new scan version), look at them in 3D, say how they look, type a note and pick a follow-up date, then **Run** does the same check on every ticked case and adds what was filled in to the case's note. Copy this one to ask people for anything before your app works on many cases (`public/batch.js`).
 - **A step in the lab's workflows**: **Check scans** runs the same check from a workflow, so a lab can check every case when scans are added to it and send the ones that need a look to a person. The app answers Pilot at once, reads the scans, and then finishes the run with its result (`onWorkflowAction` in `src/server.js`).
-- **An event of its own**: saving a reviewed copy sends Pilot **Scan reviewed**. The lab can start a workflow on it, count it in insights and see it in the case's changelog (`sendEvent` in `src/pilot.js`).
+- **Events of its own**, one about each kind of record an app's event can be about (`sendEvent` in `src/pilot.js`). The lab can start a workflow on each and count it in insights:
+  - **Scan reviewed**, about a case: saving a reviewed copy sends it.
+  - **Margin approved**, about a production task: on a case with an open design task (a production task whose name says "design"), the viewer shows **Approve margin**. The server looks the task up again with its own token and sends the event about that task, once per task (its idempotency key is the task's id, so a second click gets "already approved"). A lab's workflow can then finish the task (`onMarginApproved` in `src/server.js`, `designTaskOf` in `src/records.js`).
+  - **Scan problem**, about a customer: a check (batch action or workflow step) that finds a problem sends it about the case's customer, so a lab can count per customer whose scans need a look, make a cohort of them, or start a workflow that asks someone to call them. It says what was found, never the file names (scanners often put the patient's name in them), and the same problems on the same case count once (`sendScanProblem` in `src/server.js`).
+- **A ready-made workflow**, **Check every new scan**: when scans are added to a case, run the Check scans step; when the result is Needs review, or the check fails or times out, add an exception task to the case and email the lab. A lab sets up its own copy, switched off, from the app's page in Pilot, picks its exception task template and who gets the email, and switches it on. It isn't a file in this repo: the builder saves it in Pilot from one of its own lab's workflows (see [Ready-made workflows](#ready-made-workflows)).
 - **Buttons** that call its server: "Choose files to open" opens Pilot's file picker, and the viewer switches to those files (it asks its own server every few seconds, because Pilot doesn't reload an open page).
 - **A setup page** shown on the installed app's page in Pilot (the marker color), which tells Pilot setup is done.
 - **Connect your account**: a demo "3D Viewer account" sign-in (OAuth with PKCE), so Pilot's Connect step can be shown.
@@ -32,6 +37,8 @@ What it does in a lab that installs it:
 | `POST /pilot/check` | `action.run`: the Check scans workflow step (answers 202, then finishes the run) |
 | `GET /batch` | The form of the Review scans batch action (needs Pilot's `pilot_token`) |
 | `GET /viewer` | The page in the card (needs Pilot's `pilot_token`) |
+| `GET /api/design-task` | The viewer: the case's open design task, if it has one |
+| `POST /api/margin-approved` | The viewer's **Approve margin**: sends Margin approved about that task |
 | `GET /setup` | The setup page (needs Pilot's `pilot_token`) |
 | `/oauth/authorize`, `/oauth/token` | The demo account sign-in |
 | `GET /admin?key=` | Installations and events |
@@ -56,12 +63,44 @@ Pilot only calls https addresses it can reach, so run it on a public https addre
 3. `npm run dev`. In the app's builder, set the webhook address (`/pilot/webhook`), the setup page (`/setup`), the card
    (embed `/viewer`, data from your server `/pilot/card`, buttons calling `/pilot/action`), two batch
    actions, "Check scans" (in the background, `/pilot/batch`) and "Review scans" (on your own page, `/batch`; the names
-   give them the keys the code looks for), a field "Scan check" on cases (a dropdown with the choices Good and Needs review), an event "Scan reviewed" about a case
-   (one text property, "Saved as"), a workflow action "Check scans" that runs on a case (`/pilot/check`; a number input
-   "Max holes"; outputs "Result", a choice of Good and Needs review, and "Found", a text), and the scopes
-   `cases:read`, `cases:write` (the note and the field), `case_files:read`, `case_files:write` and `events:write`, then
-   install it in your lab.
-4. `npm test` runs the signature and token checks.
+   give them the keys the code looks for), a field "Scan check" on cases (a dropdown with the choices Good and Needs review),
+   three events (the names give them the keys the code sends):
+   - "Scan reviewed" about a case, with one text property, "Saved as";
+   - "Margin approved" about a production task, with one number property, "Marks";
+   - "Scan problem" about a customer, with two text properties, "Problem" and "Case number";
+
+   a workflow action "Check scans" that runs on a case (`/pilot/check`; a number input "Max holes"; outputs "Result", a
+   choice of Good and Needs review, and "Found", a text), and the scopes `cases:read`, `cases:write` (the note and the
+   field), `case_files:read`, `case_files:write` and `events:write`, then install it in your lab.
+4. Add the ready-made workflow (next section).
+5. `npm test` runs the signature and token checks, and the helpers that find the design task and the customer.
+
+## Ready-made workflows
+
+A workflow that comes with an app lives in Pilot, not in the app's code: the builder saves one of its own lab's workflows as
+the app's, and Pilot keeps a copy without anything only that lab has. To add **Check every new scan**:
+
+1. Install the app in your own lab (above), and in **Admin** > **Workflows** make a new workflow on **Cases**:
+   1. Trigger: **Something happens**, the event **Scans added to a case**.
+   2. Your app's step **Check scans**, with Max holes 5. Save its outputs Result and Found to two new variables, `result`
+      and `found`.
+   3. After **Done**, a condition: the variable `result` equals `Needs review`.
+   4. After the condition's true (green) branch, and after the step's **Failed** and **Timed out**: **Add Exception
+      Task**, with one of your task templates.
+   5. After it, **Send an Email** to lab users (pick yourself), for example "Case {{case.caseNumber}}: scans need review",
+      with `{{ variables.found }}` in the message.
+2. Try it: add a scan to a case and look at the workflow's run.
+3. In the app's builder: **Workflows** > **Add a workflow**, pick it, name it "Check every new scan", and click **Add to
+   the app**. Pilot takes out the task template and the people, and lists those steps as the ones each lab chooses for
+   itself.
+
+A lab that installed the app then finds it on the app's page in **Settings** > **Apps**. **Set up** makes the lab's own
+copy, switched off, and opens it in the editor; the lab picks its exception task template and who gets the email, and
+switches it on. To change it later, edit your workflow, then in the builder use **Update from your workflow** on the
+app's copy: labs see there's a new version and can set it up beside their own.
+
+A workflow can start on the app's other events too. For example: trigger **Margin approved**, then **Finish a Production
+Task** finishes the design task the event is about.
 
 ## Deploy
 

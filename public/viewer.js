@@ -267,6 +267,7 @@ async function start() {
     canSave = settings.canSave
     $('file').addEventListener('change', () => show(choices[Number($('file').value)]).catch((e) => status(e.message)))
     await loadFiles()
+    findDesignTask().catch(() => {}) // the viewer works without it
     // Pilot doesn't load this page again when someone uses the card's "Choose files to open" button (that would lose their
     // marks), so the page asks its own server now and then whether the choice changed.
     setInterval(async () => {
@@ -511,6 +512,36 @@ $('snapshot').addEventListener('click', async () => {
         status(error.message)
     } finally {
         $('snapshot').disabled = false
+    }
+})
+
+// --- Margin approved ---------------------------------------------------------------------------------------------------
+// When the case has an open design task, the person who looked at the scan can approve its margin. The app sends Pilot its
+// "Margin approved" event about that task, and the lab's workflow can finish the task (or anything else) on it.
+let designTask = null
+
+async function findDesignTask() {
+    designTask = (await call('/api/design-task')).task
+    $('approve').hidden = !designTask
+    if (designTask) $('approve').title = `Tell Pilot the margin of ${designTask.name} is approved`
+}
+
+$('approve').addEventListener('click', async () => {
+    if (!designTask) return
+    $('approve').disabled = true
+    status(`Approving the margin of ${designTask.name}…`)
+    try {
+        const answer = await call('/api/margin-approved', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ taskId: designTask.id, marks: marks.children.length }),
+        })
+        status(answer.message)
+        // A workflow may finish the task in a moment: the case page shows it after a refresh.
+        setTimeout(tellPilotTheCaseChanged, 3000)
+    } catch (error) {
+        status(error.message)
+        $('approve').disabled = false
     }
 })
 

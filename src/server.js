@@ -498,10 +498,12 @@ async function saveNote(installationId, caseId, noteId, text, color) {
     }
 }
 
-/** Downloads a file from a link Pilot sent. Only Pilot's own links: anything else in a request is not ours to fetch. */
+/**
+ * Downloads a file from a link Pilot sent (`GET /cases/{caseId}/files`): a signed storage URL, so the bytes come straight from
+ * storage. Only where Pilot keeps files (`fileOrigins`): anything else in a request is not ours to fetch.
+ */
 async function download(url) {
-    const pilot = new URL(config.api).origin
-    if (new URL(url).origin !== pilot) throw new Error('not a Pilot link')
+    if (!fileOrigins().includes(new URL(url).origin)) throw new Error('not a Pilot link')
     const res = await fetch(url, { signal: AbortSignal.timeout(120_000) })
     if (!res.ok) throw new Error(`download: ${res.status}`)
     const bytes = Buffer.from(await res.arrayBuffer())

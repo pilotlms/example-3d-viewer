@@ -299,7 +299,8 @@ async function runWorkflowCheck({ installationId, runId, subject, inputs }) {
         const maxHoles = Number.isFinite(inputs?.maxHoles) ? inputs.maxHoles : MAX_HOLES
         const result = await checkCase(installationId, { caseId: subject.caseId }, maxHoles)
         const value = result.status === 'done' ? 'Good' : 'Needs review'
-        await api(installationId, 'PUT', `/apps/cases/${encodeURIComponent(subject.caseId)}/fields`, { fields: { scan_check: value } }).catch((e) =>
+        // The app's own field, by the key it has in the builder.
+        await api(installationId, 'PUT', `/custom-field-values/Case/${encodeURIComponent(subject.caseId)}`, { fields: { scan_check: value } }).catch((e) =>
             console.error('case field', e.message),
         )
         outcome = { status: 'done', outputs: { result: value, found: result.message }, message: result.message }
@@ -802,9 +803,12 @@ async function onSave(req, res, url) {
     if (target === 'attachment') {
         saved = await saveAttachment(installationId, caseId, fileName, 'model/stl', bytes)
     } else if (target !== 'design' && target !== 'scan') {
-        const start = await api(installationId, 'POST', `/cases/${caseId}/files/upload`, { folderId: target, subPath: 'Demo viewer', fileName, contentType: 'model/stl' })
+        // A file management folder: the case's file group is in its file list.
+        const { groupId } = await api(installationId, 'GET', `/cases/${caseId}/files`)
+        if (!groupId) return json(res, 409, { message: 'This lab no longer uses file management folders. Pick another place to save to.' })
+        const start = await api(installationId, 'POST', `/files/groups/${groupId}/upload/initiate`, { folderId: target, subPath: 'Demo viewer', fileName, contentType: 'model/stl' })
         await putBytes(start.uploadUrl, bytes, 'model/stl')
-        await api(installationId, 'POST', `/cases/${caseId}/files/upload/complete`, {
+        await api(installationId, 'POST', `/files/groups/${groupId}/upload/complete`, {
             folderId: target,
             subPath: 'Demo viewer',
             cloudPath: start.cloudPath,

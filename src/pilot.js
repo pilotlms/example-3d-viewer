@@ -1,5 +1,5 @@
 // Talking to Pilot: checking what Pilot sends us (signed requests and page tokens), and calling Pilot's API with a
-// token per installation. See Backend/docs/building-pilot-apps.md, sections 4, 5, 9 and 10.
+// token per installation. See Backend/docs/building-pilot-apps.md, sections 4, 5, 9, 10, 14 and 15.
 import crypto from 'node:crypto'
 
 export const config = {
@@ -123,6 +123,21 @@ export async function api(installationId, method, path, body, { timeout = 15_000
         throw new PilotError(res.status, `${method} ${path}: ${res.status} ${message}`)
     }
     return json
+}
+
+/**
+ * Sends one of the app's own events (defined under Events in the app's builder), and tries again once. The idempotency
+ * key stays the same for both tries, so Pilot records the event once even when only its first answer got lost.
+ */
+export async function sendEvent(installationId, event, subject, properties = {}) {
+    const body = { event, subject, properties, occurredAt: new Date().toISOString(), idempotencyKey: crypto.randomUUID() }
+    try {
+        return await api(installationId, 'POST', '/apps/events', body)
+    } catch (error) {
+        if (error instanceof PilotError && error.status < 500) throw error // Pilot refused it: the same again won't help
+        await new Promise((r) => setTimeout(r, 2000))
+        return api(installationId, 'POST', '/apps/events', body)
+    }
 }
 
 /** PUTs bytes to a signed upload address Pilot gave us. */

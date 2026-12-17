@@ -4,10 +4,12 @@
 //   /pilot/action   the card's buttons (card.action, signed)
 //   /pilot/batch    the "Check scans" batch action on the Cases page (batch.run, signed): measures each case's scans
 //                   (scanCheck.js) and adds a picture of them and a note to the case
+//   /pilot/check    the same check as a step in the lab's workflows (action.run, signed): answers 202 at once, then tells
+//                   Pilot the result, and the workflow goes on with it
 //   /batch          the page of the "Review scans" batch action (opened with pilot_token): a form with a row per case,
 //                   then the same check with what people filled in
 //   /viewer         the page embedded in the card (opened with pilot_token), which opens the case's scans in 3D and
-//                   saves a reviewed copy back to the case
+//                   saves a reviewed copy back to the case, and sends Pilot the app's "Scan reviewed" event
 //   /setup          the setup page shown on the installed app's page in Pilot
 //   /oauth/*        a tiny "Demo Viewer account" sign-in, so Pilot's Connect your account can be shown too
 // Everything Pilot-facing is in pilot.js; how to set it up is in README.md.
@@ -17,7 +19,7 @@ import http from 'node:http'
 import https from 'node:https'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { api, config, forgetToken, PilotError, putBytes, verifyPageToken, verifySignature } from './pilot.js'
+import { api, config, forgetToken, PilotError, putBytes, sendEvent, verifyPageToken, verifySignature } from './pilot.js'
 import { jawOf } from '../public/meshCheck.js'
 import { loadMesh, measure, renderPng } from './scanCheck.js'
 import { recordEvent, store } from './store.js'
@@ -274,6 +276,37 @@ async function onBatch(req, res) {
     if (fresh) checkCases(body.installationId, body.runId, cases).catch((e) => console.error('batch', e.message))
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// The "Check scans" step in the lab's workflows. Pilot waits up to 10 seconds for an answer, and reading scans can take
+// longer, so we answer 202 and finish the run when we know. The workflow waits, then goes on with our outputs.
+
+async function onWorkflowAction(req, res) {
+    const body = await signedJson(req, res)
+    if (!body) return
+    if (body.type !== 'action.run' || body.action !== 'check_scans' || !body.subject?.caseId) return json(res, 400, { message: 'This app has no such action.' })
+    // Pilot sends a run again when our answer didn't reach it. The run's id stays the same, so it's only worked on once.
+    const fresh = recordEvent(`run:${body.runId}`, { type: body.type, installationId: body.installationId, subject: body.subject })
+    json(res, 202, { message: 'Checking the scans.' })
+    if (fresh) runWorkflowCheck(body).catch((e) => console.error('workflow action', e.message))
+}
+
+async function runWorkflowCheck({ installationId, runId, subject, inputs }) {
+    let outcome
+    try {
+        const maxHoles = Number.isFinite(inputs?.maxHoles) ? inputs.maxHoles : MAX_HOLES
+        const result = await checkCase(installationId, { caseId: subject.caseId }, maxHoles)
+        const value = result.status === 'done' ? 'Good' : 'Needs review'
+        await api(installationId, 'PUT', `/apps/cases/${encodeURIComponent(subject.caseId)}/fields`, { fields: { scan_check: value } }).catch((e) =>
+            console.error('case field', e.message),
+        )
+        outcome = { status: 'done', outputs: { result: value, found: result.message }, message: result.message }
+    } catch (error) {
+        console.error('workflow check', error.message)
+        outcome = { status: 'failed', message: 'Could not check the scans.' }
+    }
+    await api(installationId, 'POST', `/apps/actions/${encodeURIComponent(runId)}/complete`, outcome)
+}
+
 /** Tells Pilot what happened to some of the run's cases. */
 const report = (installationId, runId, results) => api(installationId, 'POST', `/apps/batch-runs/${encodeURIComponent(runId)}/results`, { results })
 
@@ -301,7 +334,7 @@ async function checkEach(installationId, runId, cases) {
 
 /**
  * Reports a case, and fills in the app's "Scan check" field on it, so the lab can show it as a column and filter its cases
- * by it. The field is defined on Case fields in the app's builder; without it Pilot refuses the whole report, so it's sent
+ * by it. The field is defined on Fields in the app's builder; without it Pilot refuses the whole report, so it's sent
  * again with the result alone. A lab that archived the field, or hasn't added it yet, is no error: Pilot skips it.
  */
 async function reportWithField(installationId, runId, result) {
@@ -328,7 +361,7 @@ async function scansOf(installationId, caseId) {
  * Checks one case's scans. `choices` is what a person filled in for it on our page, if they did: which scan is the upper and
  * which the lower, whether the scans look good, a note, and a day to follow up by.
  */
-async function checkCase(installationId, { caseId, choices }) {
+async function checkCase(installationId, { caseId, choices }, maxHoles = MAX_HOLES) {
     const c = { caseId }
     const found = await scansOf(installationId, caseId)
     const chosen = choices && { upper: choices.upper, lower: choices.lower }
@@ -364,7 +397,7 @@ async function checkCase(installationId, { caseId, choices }) {
         )
         if (m.triangles < 100) problems.push(`the file ${f.name} is empty`)
         else {
-            if (jaw && m.holes > MAX_HOLES) problems.push(`${m.holes} holes in the ${jaw} scan`)
+            if (jaw && m.holes > maxHoles) problems.push(`${m.holes} holes in the ${jaw} scan`)
             if (jaw && (!jaws[jaw] || jaws[jaw].m.triangles < m.triangles)) jaws[jaw] = { mesh, m }
             if (firstTwo.length < 2) firstTwo.push(mesh)
         }
@@ -763,7 +796,14 @@ async function onSave(req, res, url) {
     })
     cardCache.delete(`${installationId}:${caseId}`)
     json(res, 200, saved)
+    // The lab can start a workflow on it, count it in insights and see it in the case's changelog. The copy is saved
+    // whether or not Pilot takes the event (a lab that hasn't approved events:write yet refuses it).
+    sendEvent(installationId, 'scan_reviewed', { type: 'case', id: caseId }, { savedAs: SAVED_AS[saved.where] ?? saved.where }).catch((e) =>
+        console.error('event', e.message),
+    )
 }
+
+const SAVED_AS = { design: 'Design version', attachment: 'Attachment', folder: 'Folder' }
 
 async function saveAttachment(installationId, caseId, fileName, contentType, bytes) {
     const start = await api(installationId, 'POST', `/cases/${caseId}/attachments/initiate-upload`, { fileName, size: bytes.length, contentType })
@@ -1020,6 +1060,7 @@ async function route(req, res) {
     if (m === 'POST' && p === '/pilot/card') return onCardLoad(req, res)
     if (m === 'POST' && p === '/pilot/action') return onCardAction(req, res)
     if (m === 'POST' && p === '/pilot/batch') return onBatch(req, res)
+    if (m === 'POST' && p === '/pilot/check') return onWorkflowAction(req, res)
     if (m === 'GET' && p === '/batch') return onBatchPage(req, res, url)
     if (m === 'GET' && p === '/batch/viewer') return onTicketViewer(req, res, url)
     if (m === 'GET' && p === '/api/batch') return onBatchCases(req, res)

@@ -459,6 +459,17 @@ $('holes').addEventListener('click', () => {
     }, 30)
 })
 
+// --- Full screen -------------------------------------------------------------------------------------------------------
+// Pilot's own button on the card does this too. Pilot tells the page each time it changes, whoever changed it.
+$('full').addEventListener('click', () => {
+    window.parent.postMessage({ type: 'pilot.fullScreen', on: $('full').getAttribute('aria-pressed') !== 'true' }, portal)
+})
+
+window.addEventListener('message', (event) => {
+    if (event.source !== window.parent || event.origin !== portal || event.data?.type !== 'pilot.fullScreenChanged') return
+    $('full').setAttribute('aria-pressed', String(event.data.on))
+})
+
 // --- Saving ------------------------------------------------------------------------------------------------------------
 function tellPilotTheCaseChanged() {
     window.parent.postMessage({ type: 'pilot.refresh' }, portal)

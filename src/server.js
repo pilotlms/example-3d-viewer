@@ -295,20 +295,46 @@ async function onWorkflowAction(req, res) {
 
 async function runWorkflowCheck({ installationId, runId, subject, inputs }) {
     let outcome
+    let result
     try {
         const maxHoles = Number.isFinite(inputs?.maxHoles) ? inputs.maxHoles : MAX_HOLES
-        const result = await checkCase(installationId, { caseId: subject.caseId }, maxHoles)
-        const value = result.status === 'done' ? 'Good' : 'Needs review'
-        // The app's own field, by the key it has in the builder.
-        await api(installationId, 'PUT', `/custom-field-values/Case/${encodeURIComponent(subject.caseId)}`, { fields: { scan_check: value } }).catch((e) =>
-            console.error('case field', e.message),
-        )
-        outcome = { status: 'done', outputs: { result: value, found: result.message }, message: result.message }
+        result = await checkCase(installationId, { caseId: subject.caseId }, maxHoles)
     } catch (error) {
         console.error('workflow check', error.message)
-        outcome = { status: 'failed', message: 'Could not check the scans.' }
+        result = { caseId: subject.caseId, status: 'failed', message: 'Could not check the scans.' }
     }
+    const value = SCAN_CHECK[result.status]
+    // The app's own field, by the key it has in the builder: Couldn't check too, so the lab can find the cases to look at.
+    await api(installationId, 'PUT', `/custom-field-values/Case/${encodeURIComponent(subject.caseId)}`, { fields: { scan_check: value } }).catch((e) =>
+        console.error('case field', e.message),
+    )
+    await sendScansChecked(installationId, result, 'Workflow step', `scans-checked:${runId}`)
+    outcome = result.status === 'failed'
+        ? { status: 'failed', message: result.message }
+        : { status: 'done', outputs: { result: value, found: result.message }, message: result.message }
     await api(installationId, 'POST', `/apps/actions/${encodeURIComponent(runId)}/complete`, outcome)
+}
+
+/** What each result puts in the app's Scan check field on the case. */
+const SCAN_CHECK = { done: 'Good', needs_review: 'Needs review', failed: "Couldn't check" }
+
+/**
+ * The app's "Scans checked" event, about the case, each time a check finishes, however it was started and whatever it
+ * found: a lab counts checks and their results in insights, or starts a workflow on them (tag the case when Good, say).
+ * Never the file names or anything else about the patient: only counts and yes/no.
+ */
+async function sendScansChecked(installationId, result, from, idempotencyKey = crypto.randomUUID()) {
+    const d = result.details ?? {}
+    const properties = {
+        result: SCAN_CHECK[result.status],
+        from,
+        ...(d.byPerson !== undefined ? { byPerson: d.byPerson } : {}),
+        ...(d.scans !== undefined ? { scans: d.scans, holes: d.holes, upperScan: d.upper, lowerScan: d.lower, problems: d.problems.length } : {}),
+        ...(d.problems?.length ? { found: d.problems.join(', ').slice(0, 500) } : {}),
+    }
+    await sendEvent(installationId, 'scans_checked', { type: 'case', id: result.caseId }, properties, { idempotencyKey }).catch((e) =>
+        console.error('scans checked event', e.message),
+    )
 }
 
 /** Tells Pilot what happened to some of the run's cases. */
@@ -319,11 +345,11 @@ const reportWorking = (installationId, runId, cases) =>
 
 async function checkCases(installationId, runId, cases) {
     await reportWorking(installationId, runId, cases)
-    await checkEach(installationId, runId, cases)
+    await checkEach(installationId, runId, cases, 'Batch action')
 }
 
 /** One case at a time: each has scans of up to 150 MB. */
-async function checkEach(installationId, runId, cases) {
+async function checkEach(installationId, runId, cases, from) {
     for (const c of cases) {
         let result
         try {
@@ -332,17 +358,21 @@ async function checkEach(installationId, runId, cases) {
             console.error('batch case', error.message)
             result = { caseId: c.caseId, status: 'failed', message: 'Could not check the scans. Run it again.' }
         }
-        await reportWithField(installationId, runId, result)
+        // Not the details: the result's message already says what was found, and the batch report takes only what Pilot lists.
+        const { details, ...reported } = result
+        await reportWithField(installationId, runId, reported)
+        // A case can be checked again in the same run (Run on the review page twice): each check is its own event.
+        await sendScansChecked(installationId, result, from)
     }
 }
 
 /**
- * Reports a case, and fills in the app's "Scan check" field on it, so the lab can show it as a column and filter its cases
- * by it. The field is defined on Fields in the app's builder; without it Pilot refuses the whole report, so it's sent
+ * Reports a case, and fills in the app's "Scan check" field on it (Good, Needs review or Couldn't check), so the lab can
+ * show it as a column and filter its cases by it. The field is defined on Fields in the app's builder; without it Pilot refuses the whole report, so it's sent
  * again with the result alone. A lab that archived the field, or hasn't added it yet, is no error: Pilot skips it.
  */
 async function reportWithField(installationId, runId, result) {
-    const value = { done: 'Good', needs_review: 'Needs review' }[result.status]
+    const value = SCAN_CHECK[result.status]
     if (!value) return report(installationId, runId, [result])
     try {
         await report(installationId, runId, [{ ...result, fields: { scan_check: value } }])
@@ -372,7 +402,13 @@ async function checkCase(installationId, { caseId, choices }, maxHoles = MAX_HOL
     const scans = chosen ? found.filter((f) => [chosen.upper, chosen.lower].includes(String(f.id))) : found.slice(0, 20)
     const jawFor = (f) => (chosen ? (String(f.id) === chosen.upper ? 'upper' : 'lower') : jawOf(f))
     const filledIn = choices && (choices.note || choices.followUp || choices.result !== 'auto')
-    if (scans.length === 0 && !filledIn) return { caseId: c.caseId, status: 'needs_review', message: found.length ? 'No scans were chosen.' : 'No 3D scans on the case.' }
+    if (scans.length === 0 && !filledIn)
+        return {
+            caseId: c.caseId,
+            status: 'needs_review',
+            message: found.length ? 'No scans were chosen.' : 'No 3D scans on the case.',
+            details: { byPerson: false, scans: 0, holes: 0, upper: false, lower: false, problems: [found.length ? 'no scans chosen' : 'no 3D scans'] },
+        }
 
     const lines = []
     const problems = []
@@ -451,9 +487,11 @@ async function checkCase(installationId, { caseId, choices }, maxHoles = MAX_HOL
     if ((byPerson ? !good : problems.length > 0) && unnamed.length) {
         sendScanProblem(installationId, c.caseId, unnamed).catch((e) => console.error('scan problem event', e.message))
     }
-    if (byPerson) return { caseId: c.caseId, status: good ? 'done' : 'needs_review', message: `${good ? 'Looks good' : 'Needs a look'}, says the reviewer. ${tail}`.trim() }
-    if (problems.length) return { caseId: c.caseId, status: 'needs_review', message: `${sentence(problems.join(', '))}. ${tail}`.trim() }
-    return { caseId: c.caseId, status: 'done', message: `Upper and lower look complete (${holes} hole${holes === 1 ? '' : 's'}). ${tail}`.trim() }
+    // For the Scans checked event: counts and yes/no only, and the problems without file names.
+    const details = { byPerson: Boolean(byPerson), scans: scans.length, holes, upper: Boolean(jaws.upper), lower: Boolean(jaws.lower), problems: unnamed }
+    if (byPerson) return { caseId: c.caseId, status: good ? 'done' : 'needs_review', message: `${good ? 'Looks good' : 'Needs a look'}, says the reviewer. ${tail}`.trim(), details }
+    if (problems.length) return { caseId: c.caseId, status: 'needs_review', message: `${sentence(problems.join(', '))}. ${tail}`.trim(), details }
+    return { caseId: c.caseId, status: 'done', message: `Upper and lower look complete (${holes} hole${holes === 1 ? '' : 's'}). ${tail}`.trim(), details }
 }
 
 /**
@@ -682,7 +720,7 @@ async function onBatchRun(req, res) {
         throw error
     }
     json(res, 200, { started: cases.length })
-    checkEach(session.installationId, session.runId, cases).catch((e) => console.error('batch', e.message)).finally(free)
+    checkEach(session.installationId, session.runId, cases, 'Review page').catch((e) => console.error('batch', e.message)).finally(free)
 }
 
 /** What a person filled in for a case, and nothing else. */
